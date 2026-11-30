@@ -17,4 +17,11 @@
     <path
         android:fillColor="#0F766E"
         android:pathData="M67,47a4,4 0 1,0 0,8a4,4 0 1,0 0,-8z" />
+    <!-- Mint checkmark badge -->
+    <path
+        android:fillColor="#5EEAD4"
+        android:pathData="M75,57a13,13 0 1,0 0,26a13,13 0 1,0 0,-26z" />
+    <path
+        android:fillColor="#134E4A"
+        android:pathData="M67,70 L70,67 L73.5,70.5 L80,64 L83,67 L73.5,76.5 Z" />
 </vector>

@@ -1,0 +1,42 @@
+# Gradle & build outputs
+**/.gradle/
+**/.kotlin/
+**/build/
+**/.cxx/
+**/.externalNativeBuild/
+
+# Android Studio / IntelliJ IDEA
+**/.idea/
+*.iml
+**/local.properties
+
+# Build artifacts & signing
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Node / Turborepo / Web
+**/node_modules/
+**/dist/
+**/.turbo/
+apps/api/data/
+apps/api/uploads/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+**/.refreance/

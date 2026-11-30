@@ -55,13 +55,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onSmsPermissionResult(granted: Boolean) {
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            state.copy(
                 smsPermissionGranted = granted,
-                statusMessage = if (granted) {
-                    "SMS permission granted. Waiting for matching OTP."
+                connectionState = if (!granted && state.connectionState == ConnectionState.IDLE) {
+                    ConnectionState.IDLE
                 } else {
-                    "SMS permission denied. Automatic OTP forwarding is disabled."
+                    state.connectionState
                 },
             )
         }

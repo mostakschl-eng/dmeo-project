@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
                     onSaveAndConnect = {
                         viewModel.saveAndConnect(onNeedSmsPermission = ::ensureSmsPermissions)
                     },
-                    onCheckHealth = viewModel::checkHealth,
+                    onRequestSmsPermission = ::ensureSmsPermissions,
                 )
             }
         }
