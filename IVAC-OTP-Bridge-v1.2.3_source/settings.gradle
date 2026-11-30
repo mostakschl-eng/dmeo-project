@@ -1,0 +1,3 @@
+rootProject.name = 'IVAC OTP Bridge'
+
+include 'app'
