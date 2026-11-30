@@ -1,0 +1,686 @@
+import { useEffect, useMemo, useState } from "react";
+import type { ClientRecord, ClientStatus, DashboardSummary } from "@ivac/shared";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  FileText,
+  MessageSquare,
+  Moon,
+  Play,
+  Plus,
+  Search,
+  Smartphone,
+  StepForward,
+  Sun,
+  Trash2,
+  Upload,
+  Users,
+} from "lucide-react";
+import {
+  continueClientSession,
+  deleteClient,
+  fetchClients,
+  startBatch,
+  startClientSession,
+  submitManualOtp,
+  updateClientStatus,
+  uploadClientPdf,
+} from "./api";
+import { AddClientModal } from "./components/AddClientModal";
+import { SmsDrawer } from "./components/SmsDrawer";
+
+const STATUS_META: Record<ClientStatus, { label: string; classes: string }> = {
+  created: {
+    label: "Created",
+    classes:
+      "border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300",
+  },
+  logging_in: {
+    label: "Logging in",
+    classes:
+      "border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300",
+  },
+  waiting_otp: {
+    label: "Waiting OTP",
+    classes:
+      "border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300",
+  },
+  logged_in: {
+    label: "Logged in",
+    classes:
+      "border-teal-200 bg-teal-50 text-teal-700 dark:border-teal-500/30 dark:bg-teal-500/15 dark:text-teal-300",
+  },
+  selecting_slot: {
+    label: "Selecting slot",
+    classes:
+      "border-cyan-200 bg-cyan-50 text-cyan-700 dark:border-cyan-500/30 dark:bg-cyan-500/15 dark:text-cyan-300",
+  },
+  manual_action: {
+    label: "Manual action",
+    classes:
+      "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300",
+  },
+  completed: {
+    label: "Completed",
+    classes:
+      "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300",
+  },
+  failed: {
+    label: "Failed",
+    classes:
+      "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-300",
+  },
+};
+
+const EMPTY_SUMMARY: DashboardSummary = {
+  totalClients: 0,
+  loggedIn: 0,
+  pending: 0,
+  manualAction: 0,
+  completed: 0,
+  appOnline: 0,
+};
+
+function formatShortDate(isoDate: string): string {
+  const parsed = new Date(`${isoDate}T00:00:00`);
+  if (Number.isNaN(parsed.getTime())) return isoDate;
+  return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function formatLastUpdate(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+export function App() {
+  const [clients, setClients] = useState<ClientRecord[]>([]);
+  const [summary, setSummary] = useState<DashboardSummary>(EMPTY_SUMMARY);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "online" | "manual" | "completed">(
+    "all",
+  );
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [addOpen, setAddOpen] = useState(false);
+  const [smsClient, setSmsClient] = useState<ClientRecord | null>(null);
+  const [copiedOtpId, setCopiedOtpId] = useState<number | null>(null);
+  const [manualOtpMap, setManualOtpMap] = useState<Record<number, string>>({});
+  const [toast, setToast] = useState<string | null>(null);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem("ivac-theme") !== "light";
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add("dark");
+      localStorage.setItem("ivac-theme", "dark");
+    } else {
+      root.classList.remove("dark");
+      localStorage.setItem("ivac-theme", "light");
+    }
+  }, [darkMode]);
+
+  const loadData = async () => {
+    try {
+      const data = await fetchClients();
+      setClients(data.clients);
+      setSummary(data.summary);
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  useEffect(() => {
+    void loadData();
+
+    const events = new EventSource("/api/events");
+    events.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(event.data);
+        if (parsed.type === "otp_received") {
+          setToast(`OTP ${parsed.otp} saved for ${parsed.phone}`);
+          setTimeout(() => setToast(null), 5000);
+        } else if (parsed.type === "manual_action_required") {
+          setToast(`Manual action needed for ${parsed.phone}`);
+          setTimeout(() => setToast(null), 6000);
+        }
+      } catch {
+        // ignore
+      }
+      void loadData();
+    };
+
+    return () => events.close();
+  }, []);
+
+  const filteredClients = useMemo(() => {
+    return clients.filter((c) => {
+      if (statusFilter === "online" && !c.appOnline) return false;
+      if (statusFilter === "manual" && c.status !== "manual_action") return false;
+      if (statusFilter === "completed" && c.status !== "completed") return false;
+      if (!search.trim()) return true;
+      const q = search.toLowerCase();
+      return (
+        c.phone.toLowerCase().includes(q) ||
+        c.fullName.toLowerCase().includes(q) ||
+        c.ivacCenter.toLowerCase().includes(q)
+      );
+    });
+  }, [clients, search, statusFilter]);
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedIds.length === filteredClients.length) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(filteredClients.map((c) => c.id));
+    }
+  };
+
+  const copyOtp = (client: ClientRecord) => {
+    if (!client.latestOtp) return;
+    void navigator.clipboard.writeText(client.latestOtp);
+    setCopiedOtpId(client.id);
+    setTimeout(() => setCopiedOtpId(null), 1500);
+  };
+
+  const handleManualOtpInput = async (clientId: number, raw: string, submitNow = false) => {
+    const digits = raw.replace(/\D/g, "").slice(0, 8);
+    setManualOtpMap((prev) => ({ ...prev, [clientId]: digits }));
+
+    if ((submitNow && digits.length >= 4) || digits.length === 6) {
+      try {
+        await submitManualOtp(clientId, digits);
+        setManualOtpMap((prev) => {
+          const next = { ...prev };
+          delete next[clientId];
+          return next;
+        });
+      } catch (err) {
+        setToast(err instanceof Error ? err.message : "Failed to submit OTP");
+        setTimeout(() => setToast(null), 4000);
+      }
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors dark:bg-slate-950 dark:text-slate-100">
+      <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-7 sm:px-8">
+        {/* Top Bar */}
+        <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-3.5">
+            <img
+              src="/logo.svg"
+              alt="IVAC OTP Logo"
+              className="h-11 w-11 shrink-0 rounded-xl shadow-xs"
+            />
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                IVAC Slot &amp; OTP Control
+              </h1>
+              <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
+                Manage client slots, PDFs, and live or manual OTPs in one place
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setDarkMode((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-xs hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              title="Toggle Light / Dark Mode"
+            >
+              {darkMode ? (
+                <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4 text-slate-600" />
+              )}
+              {darkMode ? "Light" : "Dark"}
+            </button>
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => startBatch(selectedIds)}
+                className="inline-flex items-center gap-2 rounded-xl border border-teal-500/40 bg-teal-500/15 px-4 py-2 text-sm font-semibold text-teal-700 hover:bg-teal-500/25 dark:text-teal-300"
+              >
+                <Play className="h-4 w-4" />
+                Run Batch ({selectedIds.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setAddOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-teal-500 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+            >
+              <Plus className="h-4 w-4" />
+              Add Client
+            </button>
+          </div>
+        </header>
+
+        {toast && (
+          <div className="rounded-xl border border-teal-500/40 bg-teal-500/15 px-4 py-3 text-sm font-medium text-teal-800 dark:text-teal-200">
+            {toast}
+          </div>
+        )}
+
+        {/* KPI Cards */}
+        <section className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+          <KpiCard
+            title="Total clients"
+            value={summary.totalClients}
+            subtitle="All applications"
+            icon={<Users className="h-4 w-4 text-slate-600 dark:text-slate-300" />}
+          />
+          <KpiCard
+            title="App online"
+            value={summary.appOnline}
+            subtitle="Phone connected"
+            icon={<Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />}
+          />
+          <KpiCard
+            title="Waiting OTP"
+            value={summary.pending}
+            subtitle="Pending login or OTP"
+            icon={<Clock className="h-4 w-4 text-violet-600 dark:text-violet-400" />}
+          />
+          <KpiCard
+            title="Manual action"
+            value={summary.manualAction}
+            subtitle="CAPTCHA / payment"
+            icon={<AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />}
+          />
+          <KpiCard
+            title="Completed"
+            value={summary.completed}
+            subtitle="Slots confirmed"
+            icon={<CheckCircle2 className="h-4 w-4 text-teal-600 dark:text-teal-400" />}
+          />
+        </section>
+
+        {/* Unified Applications Card */}
+        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/70">
+          {/* Card Toolbar */}
+          <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Client Applications
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {filteredClients.length} shown
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search client or phone..."
+                  className="w-56 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-sm text-slate-900 outline-none focus:border-teal-500 dark:border-slate-800 dark:bg-slate-950 dark:text-white dark:focus:border-teal-400"
+                />
+              </div>
+
+              <div className="flex items-center rounded-xl border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-800 dark:bg-slate-950">
+                {(
+                  [
+                    ["all", "All"],
+                    ["online", "Online"],
+                    ["manual", "Manual"],
+                    ["completed", "Done"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setStatusFilter(key)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      statusFilter === key
+                        ? "bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white"
+                        : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Clean Single-Row Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
+                <tr>
+                  <th className="w-10 px-4 py-3">
+                    <input
+                      type="checkbox"
+                      checked={
+                        filteredClients.length > 0 &&
+                        selectedIds.length === filteredClients.length
+                      }
+                      onChange={toggleSelectAll}
+                      className="rounded border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </th>
+                  <th className="px-4 py-3">Client</th>
+                  <th className="px-4 py-3">Center &amp; Dates</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Last Update</th>
+                  <th className="px-4 py-3">OTP</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {filteredClients.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={7}
+                      className="px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400"
+                    >
+                      No matching clients found.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredClients.map((client) => {
+                    const meta = STATUS_META[client.status];
+                    const isContinuing =
+                      client.status === "manual_action" || client.status === "logging_in";
+                    const waitingOtp = client.status === "waiting_otp";
+
+                    return (
+                      <tr
+                        key={client.id}
+                        className="transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-900"
+                      >
+                        <td className="px-4 py-3.5">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(client.id)}
+                            onChange={() => toggleSelect(client.id)}
+                            className="rounded border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900"
+                          />
+                        </td>
+
+                        {/* Client */}
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center gap-3">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                              #{client.id}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="whitespace-nowrap font-semibold text-slate-900 dark:text-white">
+                                {client.fullName}
+                              </div>
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="font-mono text-slate-500 dark:text-slate-400">
+                                  {client.phone}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1 whitespace-nowrap font-medium ${
+                                    client.appOnline
+                                      ? "text-emerald-600 dark:text-emerald-400"
+                                      : "text-slate-400 dark:text-slate-500"
+                                  }`}
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      client.appOnline
+                                        ? "bg-emerald-500 dark:bg-emerald-400"
+                                        : "bg-slate-400 dark:bg-slate-600"
+                                    }`}
+                                  />
+                                  {client.appOnline ? "Online" : "Offline"}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+
+                        {/* Center & Priority Dates */}
+                        <td className="px-4 py-3.5">
+                          <div className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-200">
+                            {client.ivacCenter || "—"}
+                          </div>
+                          <div className="mt-1 flex flex-nowrap items-center gap-1.5">
+                            {client.preferredDates.slice(0, 3).map((d, idx) => (
+                              <span
+                                key={d}
+                                title={`Priority #${idx + 1}: ${d}`}
+                                className={`whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium ${
+                                  client.selectedDate === d
+                                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                    : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                }`}
+                              >
+                                {formatShortDate(d)}
+                              </span>
+                            ))}
+                            {client.preferredDates.length > 3 && (
+                              <span className="text-xs text-slate-400">
+                                +{client.preferredDates.length - 3}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Status */}
+                        <td className="px-4 py-3.5">
+                          <span
+                            title={client.statusNote ?? undefined}
+                            className={`inline-block whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${meta.classes}`}
+                          >
+                            {meta.label}
+                          </span>
+                        </td>
+
+                        {/* Last Update */}
+                        <td className="whitespace-nowrap px-4 py-3.5 text-xs text-slate-500 dark:text-slate-400">
+                          {formatLastUpdate(client.updatedAt)}
+                        </td>
+
+                        {/* OTP (Auto from DB/App or Direct Paste when Waiting OTP) */}
+                        <td className="px-4 py-3.5">
+                          {waitingOtp && !client.latestOtp ? (
+                            <input
+                              value={manualOtpMap[client.id] ?? ""}
+                              onChange={(e) =>
+                                void handleManualOtpInput(client.id, e.target.value, false)
+                              }
+                              onPaste={(e) => {
+                                const pasted = e.clipboardData.getData("text");
+                                if (pasted) {
+                                  e.preventDefault();
+                                  void handleManualOtpInput(client.id, pasted, true);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  void handleManualOtpInput(
+                                    client.id,
+                                    manualOtpMap[client.id] ?? "",
+                                    true,
+                                  );
+                                }
+                              }}
+                              placeholder="Paste OTP..."
+                              maxLength={8}
+                              className="w-28 rounded-lg border border-violet-300 bg-violet-50/60 px-2.5 py-1 font-mono text-xs text-slate-900 outline-none focus:border-teal-500 dark:border-violet-500/40 dark:bg-slate-950 dark:text-white dark:focus:border-teal-400"
+                            />
+                          ) : client.latestOtp ? (
+                            <button
+                              type="button"
+                              onClick={() => copyOtp(client)}
+                              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-teal-500/30 bg-teal-500/10 px-2.5 py-1 font-mono text-xs font-bold text-teal-700 hover:bg-teal-500/20 dark:text-teal-300"
+                              title="Click to copy OTP"
+                            >
+                              {client.latestOtp}
+                              {copiedOtpId === client.id ? (
+                                <Check className="h-3 w-3" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
+                          )}
+                        </td>
+
+                        {/* Actions (single clean row) */}
+                        <td className="px-4 py-3.5">
+                          <div className="flex flex-nowrap items-center justify-end gap-1.5">
+                            {isContinuing ? (
+                              <ActionButton
+                                label="Continue"
+                                primary
+                                icon={<StepForward className="h-3.5 w-3.5" />}
+                                onClick={() => continueClientSession(client.id)}
+                              />
+                            ) : (
+                              <ActionButton
+                                label="Start"
+                                primary
+                                icon={<Play className="h-3.5 w-3.5" />}
+                                onClick={() => startClientSession(client.id)}
+                              />
+                            )}
+
+                            <ActionButton
+                              label="SMS"
+                              icon={<MessageSquare className="h-3.5 w-3.5" />}
+                              onClick={() => setSmsClient(client)}
+                            />
+
+                            {client.pdfOriginalName ? (
+                              <a
+                                href={`/api/clients/${client.id}/pdf`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                                title={client.pdfOriginalName}
+                              >
+                                <FileText className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                                PDF
+                              </a>
+                            ) : (
+                              <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:border-teal-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                <Upload className="h-3.5 w-3.5" />
+                                PDF
+                                <input
+                                  type="file"
+                                  accept="application/pdf,.pdf"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) void uploadClientPdf(client.id, f);
+                                  }}
+                                />
+                              </label>
+                            )}
+
+                            {client.status !== "completed" && (
+                              <ActionButton
+                                label="Done"
+                                icon={<Check className="h-3.5 w-3.5" />}
+                                onClick={() =>
+                                  updateClientStatus(client.id, "completed", "Slot confirmed")
+                                }
+                              />
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => deleteClient(client.id)}
+                              className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-600 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400 dark:hover:bg-rose-500/20"
+                              title="Delete client"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <AddClientModal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        onCreated={loadData}
+      />
+
+      <SmsDrawer client={smsClient} onClose={() => setSmsClient(null)} />
+    </div>
+  );
+}
+
+function KpiCard({
+  title,
+  value,
+  subtitle,
+  icon,
+}: {
+  title: string;
+  value: number;
+  subtitle: string;
+  icon: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{title}</span>
+        <div className="rounded-lg bg-slate-100 p-1.5 dark:bg-slate-800">{icon}</div>
+      </div>
+      <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{value}</div>
+      <div className="mt-0.5 text-xs text-slate-500">{subtitle}</div>
+    </div>
+  );
+}
+
+function ActionButton({
+  label,
+  icon,
+  primary = false,
+  onClick,
+}: {
+  label: string;
+  icon?: React.ReactNode;
+  primary?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={
+        primary
+          ? "inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+          : "inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+      }
+    >
+      {icon}
+      {label}
+    </button>
+  );
+}
