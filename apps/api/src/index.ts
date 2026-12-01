@@ -22,11 +22,19 @@ import {
   getSummary,
   listClients,
   listSmsLogs,
+  normalizePhone,
   recordHeartbeat,
   recordOtp,
   updateClientStatus,
 } from "./db.js";
 import { broadcastSse, subscribeSse } from "./events.js";
+import {
+  isSupabaseEnabled,
+  startSupabaseRealtime,
+  syncClientToSupabase,
+  deleteClientFromSupabase,
+  uploadPdfToSupabase,
+} from "./supabase.js";
 import {
   closeClientSession,
   continueClientSession,
@@ -43,9 +51,6 @@ const DEVICE_TOKEN =
   process.env.DEVICE_TOKEN ?? "8da7b21834a22b437cd1217cf28df6ecf2e7d2b352052a9f";
 
 const app = Fastify({ logger: true });
-
-await app.register(cors, { origin: true });
-await app.register(multipart, { limits: { fileSize: 20 * 1024 * 1024 } });
 
 function verifyDeviceToken(headerValue: string | string[] | undefined): boolean {
   const token = Array.isArray(headerValue) ? headerValue[0] : headerValue;
@@ -188,6 +193,27 @@ app.post("/api/clients", async (request, reply) => {
   }
 
   const client = createClient(parsed.data, uploadedPdfs);
+  void syncClientToSupabase({
+    phone: client.phone,
+    phoneNormalized: normalizePhone(client.phone),
+    fullName: client.fullName,
+    password: parsed.data.ivacPassword,
+    selectedDate: client.selectedDate,
+    status: client.status,
+    statusNote: client.statusNote,
+    deviceId: client.deviceId,
+    appVersion: client.appVersion,
+    lastHeartbeatAt: client.lastHeartbeatAt,
+    latestOtp: client.latestOtp,
+    latestOtpAt: client.latestOtpAt,
+    notes: client.notes,
+  }).then(() =>
+    Promise.all(
+      uploadedPdfs.map((pdf) =>
+        uploadPdfToSupabase(normalizePhone(client.phone), pdf.originalName, pdf.storedPath),
+      ),
+    ),
+  );
   broadcastSse({ type: "clients_updated" });
   return reply.code(201).send({ ok: true, client });
 });
@@ -214,6 +240,13 @@ app.post("/api/clients/:id/pdf", async (request, reply) => {
   }
 
   const updated = addClientPdfs(id, uploaded);
+  if (updated) {
+    void Promise.all(
+      uploaded.map((pdf) =>
+        uploadPdfToSupabase(normalizePhone(updated.phone), pdf.originalName, pdf.storedPath),
+      ),
+    );
+  }
   broadcastSse({ type: "clients_updated" });
   return { ok: true, client: updated };
 });
@@ -365,14 +398,73 @@ app.post("/api/batches/start", async (request) => {
 
 app.delete("/api/clients/:id", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
+  const existing = getClientById(id);
   await closeClientSession(id);
   const deleted = deleteClient(id);
   if (!deleted) return reply.code(404).send({ ok: false, message: "Client not found" });
+  if (existing) {
+    void deleteClientFromSupabase(normalizePhone(existing.phone));
+  }
   broadcastSse({ type: "clients_updated" });
   return { ok: true };
 });
 
-app.listen({ port: PORT, host: HOST }).catch((err) => {
+const WEB_DIST_DIR = process.env.IVAC_WEB_DIST?.trim();
+if (WEB_DIST_DIR && fs.existsSync(WEB_DIST_DIR)) {
+  const mimeTypes: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+  };
+  app.setNotFoundHandler(async (request, reply) => {
+    const urlPath = (request.url.split("?")[0] ?? "/").replace(/^\/+/, "");
+    if (urlPath.startsWith("api/") || urlPath.startsWith("device/")) {
+      return reply.code(404).send({ ok: false, message: "Not found" });
+    }
+    const candidate = path.resolve(WEB_DIST_DIR, urlPath || "index.html");
+    const safeFile =
+      candidate.startsWith(path.resolve(WEB_DIST_DIR)) &&
+      fs.existsSync(candidate) &&
+      fs.statSync(candidate).isFile()
+        ? candidate
+        : path.join(WEB_DIST_DIR, "index.html");
+    const ext = path.extname(safeFile).toLowerCase();
+    reply.type(mimeTypes[ext] ?? "application/octet-stream");
+    return reply.send(fs.readFileSync(safeFile));
+  });
+}
+
+async function startServer() {
+  await app.register(cors, { origin: true });
+  await app.register(multipart, { limits: { fileSize: 20 * 1024 * 1024 } });
+  if (isSupabaseEnabled()) {
+    startSupabaseRealtime({
+      onOtpInsert: (phone, otp, sender, message) => {
+        const saved = recordOtp(phone, otp, sender, message);
+        if (saved) {
+          deliverOtpToSession(saved.client.id, otp);
+          broadcastSse({
+            type: "otp_received",
+            clientId: saved.client.id,
+            phone: saved.client.phone,
+            otp,
+          });
+          broadcastSse({ type: "clients_updated" });
+        }
+      },
+      onClientUpdate: () => {
+        broadcastSse({ type: "clients_updated" });
+      },
+    });
+  }
+  await app.listen({ port: PORT, host: HOST });
+}
+
+startServer().catch((err) => {
   app.log.error(err);
   process.exit(1);
 });

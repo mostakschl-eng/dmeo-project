@@ -1,0 +1,42 @@
+{
+  "name": "@ivac/desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "IVAC OTP & Appointment Automation Desktop App",
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "tsc && electron .",
+    "build": "tsc && node scripts/prepare-resources.mjs",
+    "package": "pnpm build && electron-builder --win portable dir",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "playwright": "^1.51.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.8.3"
+  },
+  "build": {
+    "appId": "com.ivac.otp.automation",
+    "productName": "IVAC Automation",
+    "asar": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "bundle/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "dir"
+      ]
+    }
+  }
+}

@@ -10,8 +10,14 @@ import type {
   SmsLogRecord,
 } from "@ivac/shared";
 
-const DATA_DIR = path.resolve(import.meta.dirname, "../data");
-export const UPLOADS_DIR = path.resolve(import.meta.dirname, "../uploads");
+const BASE_DATA_DIR = process.env.IVAC_DATA_DIR?.trim();
+const MODULE_DIR = typeof __dirname !== "undefined" ? __dirname : import.meta.dirname;
+const DATA_DIR = BASE_DATA_DIR
+  ? path.resolve(BASE_DATA_DIR, "data")
+  : path.resolve(MODULE_DIR, "../data");
+export const UPLOADS_DIR = BASE_DATA_DIR
+  ? path.resolve(BASE_DATA_DIR, "uploads")
+  : path.resolve(MODULE_DIR, "../uploads");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });

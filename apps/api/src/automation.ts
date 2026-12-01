@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import { getClientById, getClientPassword, updateClientStatus } from "./db.js";
+import { UPLOADS_DIR, getClientById, getClientPassword, normalizePhone, updateClientStatus } from "./db.js";
 import { broadcastSse } from "./events.js";
+import { ensurePdfLocalFromSupabase } from "./supabase.js";
 
 function getPortalUrl(): string {
   return process.env.IVAC_PORTAL_URL?.trim() || "https://appointment.ivacbd.com/";
@@ -24,11 +25,23 @@ async function ensureBrowser(): Promise<Browser> {
   if (sharedBrowser && sharedBrowser.isConnected()) {
     return sharedBrowser;
   }
-  sharedBrowser = await chromium.launch({
-    headless: process.env.PLAYWRIGHT_HEADLESS === "true",
-    args: ["--start-maximized"],
-  });
-  return sharedBrowser;
+  const headless = process.env.PLAYWRIGHT_HEADLESS === "true";
+  const args = ["--start-maximized"];
+  try {
+    sharedBrowser = await chromium.launch({ headless, args });
+    return sharedBrowser;
+  } catch (err) {
+    // On a fresh PC without downloaded Playwright Chromium, fall back to Edge or Chrome
+    for (const channel of ["msedge", "chrome"] as const) {
+      try {
+        sharedBrowser = await chromium.launch({ channel, headless, args });
+        return sharedBrowser;
+      } catch {
+        // try next browser channel
+      }
+    }
+    throw err;
+  }
 }
 
 /**
@@ -492,7 +505,10 @@ export async function startClientSession(clientId: number): Promise<void> {
     );
 
     // Step 6: Upload PDFs -> Verification -> Confirm All Information is Correct -> Save and Continue
-    const existingPdfs = client.pdfs.map((p) => p.storedPath).filter((p) => p && fs.existsSync(p));
+    const resolvedPdfs = await Promise.all(
+      client.pdfs.map((p) => ensurePdfLocalFromSupabase(p.storedPath, normalizePhone(client.phone), UPLOADS_DIR)),
+    );
+    const existingPdfs = resolvedPdfs.filter((p): p is string => Boolean(p && fs.existsSync(p)));
     if (existingPdfs.length > 0) {
       updateClientStatus(
         clientId,

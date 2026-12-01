@@ -25,12 +25,15 @@ signing.properties
 .env.*
 !.env.example
 
-# Node / Turborepo / Web
+# Node / Turborepo / Web / Desktop
 **/node_modules/
 **/dist/
 **/.turbo/
 apps/api/data/
 apps/api/uploads/
+apps/desktop/bundle/
+apps/desktop/release/
+*.exe
 
 # OS & editor files
 .DS_Store
