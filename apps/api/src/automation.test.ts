@@ -13,11 +13,13 @@ import {
   updateClientStatus,
 } from "./db.js";
 
-test("pickFirstAvailableDate picks highest-priority available date", () => {
+test("pickFirstAvailableDate picks highest-priority available date or auto-picks first available", () => {
   const preferred = ["2026-12-05", "2026-12-06", "2026-12-08"];
-  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-08", "2026-12-06"]), "2026-12-06");
-  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-05", "2026-12-08"]), "2026-12-05");
-  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-12"]), null);
+  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-08", "2026-12-06"], "preferred"), "2026-12-06");
+  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-05", "2026-12-08"], "preferred"), "2026-12-05");
+  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-12"], "preferred"), null);
+  assert.equal(pickFirstAvailableDate([], ["2026-12-12", "2026-12-13"], "auto"), "2026-12-12");
+  assert.equal(pickFirstAvailableDate(preferred, ["2026-12-12", "2026-12-13"], "auto"), "2026-12-12");
 });
 
 test("normalizePhone matches +880 and 017 formats", () => {
@@ -30,11 +32,7 @@ test("full client lifecycle: create -> heartbeat -> waiting_otp -> manual/app OT
   const created = createClient({
     phone: testPhone,
     fullName: "Test Applicant",
-    webFileId: "",
-    ivacCenter: "Dhaka (JFP)",
-    visaType: "Tourist",
-    batchTag: "ivac 1",
-    preferredDates: ["2026-12-05", "2026-12-06"],
+    ivacPassword: "test-password-123",
     notes: "",
   });
 

@@ -12,11 +12,13 @@ import {
 } from "@ivac/shared";
 import {
   UPLOADS_DIR,
-  attachPdf,
+  addClientPdfs,
   createClient,
   deleteClient,
+  deleteClientPdf,
   getClientById,
   getClientByPhone,
+  getClientPdfById,
   getSummary,
   listClients,
   listSmsLogs,
@@ -29,7 +31,10 @@ import {
   closeClientSession,
   continueClientSession,
   deliverOtpToSession,
+  pauseClientSession,
+  restartClientSession,
   startClientSession,
+  stopClientSession,
 } from "./automation.js";
 
 const PORT = Number(process.env.PORT ?? 4173);
@@ -139,7 +144,7 @@ app.get("/api/clients", async () => ({
 
 app.post("/api/clients", async (request, reply) => {
   let bodyFields: Record<string, unknown> = {};
-  let uploadedPdf: { originalName: string; storedPath: string } | null = null;
+  const uploadedPdfs: { originalName: string; storedPath: string }[] = [];
 
   if (request.isMultipart()) {
     const parts = request.parts();
@@ -149,7 +154,7 @@ app.post("/api/clients", async (request, reply) => {
         const dest = path.join(UPLOADS_DIR, safeName);
         const buf = await part.toBuffer();
         fs.writeFileSync(dest, buf);
-        uploadedPdf = { originalName: part.filename || "webfile.pdf", storedPath: dest };
+        uploadedPdfs.push({ originalName: part.filename || "webfile.pdf", storedPath: dest });
       } else {
         bodyFields[part.fieldname] = part.value;
       }
@@ -171,8 +176,10 @@ app.post("/api/clients", async (request, reply) => {
 
   const parsed = CreateClientSchema.safeParse(bodyFields);
   if (!parsed.success) {
-    if (uploadedPdf && fs.existsSync(uploadedPdf.storedPath)) {
-      fs.unlinkSync(uploadedPdf.storedPath);
+    for (const file of uploadedPdfs) {
+      if (fs.existsSync(file.storedPath)) {
+        fs.unlinkSync(file.storedPath);
+      }
     }
     return reply.code(400).send({
       ok: false,
@@ -180,7 +187,7 @@ app.post("/api/clients", async (request, reply) => {
     });
   }
 
-  const client = createClient(parsed.data, uploadedPdf);
+  const client = createClient(parsed.data, uploadedPdfs);
   broadcastSse({ type: "clients_updated" });
   return reply.code(201).send({ ok: true, client });
 });
@@ -190,14 +197,43 @@ app.post("/api/clients/:id/pdf", async (request, reply) => {
   const existing = getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
-  const file = await request.file();
-  if (!file) return reply.code(400).send({ ok: false, message: "No PDF file provided" });
+  const uploaded: { originalName: string; storedPath: string }[] = [];
+  if (request.isMultipart()) {
+    for await (const part of request.parts()) {
+      if (part.type === "file") {
+        const safeName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${path.basename(part.filename || "webfile.pdf")}`;
+        const dest = path.join(UPLOADS_DIR, safeName);
+        fs.writeFileSync(dest, await part.toBuffer());
+        uploaded.push({ originalName: part.filename || "webfile.pdf", storedPath: dest });
+      }
+    }
+  }
 
-  const safeName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${path.basename(file.filename || "webfile.pdf")}`;
-  const dest = path.join(UPLOADS_DIR, safeName);
-  fs.writeFileSync(dest, await file.toBuffer());
+  if (uploaded.length === 0) {
+    return reply.code(400).send({ ok: false, message: "No PDF file provided" });
+  }
 
-  const updated = attachPdf(id, file.filename || "webfile.pdf", dest);
+  const updated = addClientPdfs(id, uploaded);
+  broadcastSse({ type: "clients_updated" });
+  return { ok: true, client: updated };
+});
+
+app.get("/api/clients/:id/pdfs/:pdfId", async (request, reply) => {
+  const params = request.params as { id: string; pdfId: string };
+  const pdf = getClientPdfById(Number(params.id), Number(params.pdfId));
+  if (!pdf?.storedPath || !fs.existsSync(pdf.storedPath)) {
+    return reply.code(404).send({ ok: false, message: "PDF not found" });
+  }
+
+  reply.header("Content-Type", "application/pdf");
+  reply.header("Content-Disposition", `inline; filename="${pdf.originalName || "webfile.pdf"}"`);
+  return fs.createReadStream(pdf.storedPath);
+});
+
+app.delete("/api/clients/:id/pdfs/:pdfId", async (request, reply) => {
+  const params = request.params as { id: string; pdfId: string };
+  const updated = deleteClientPdf(Number(params.id), Number(params.pdfId));
+  if (!updated) return reply.code(404).send({ ok: false, message: "PDF not found" });
   broadcastSse({ type: "clients_updated" });
   return { ok: true, client: updated };
 });
@@ -239,6 +275,33 @@ app.post("/api/clients/:id/continue", async (request, reply) => {
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   void continueClientSession(id);
+  return { ok: true };
+});
+
+app.post("/api/clients/:id/pause", async (request, reply) => {
+  const id = Number((request.params as { id: string }).id);
+  const existing = getClientById(id);
+  if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
+
+  void pauseClientSession(id);
+  return { ok: true };
+});
+
+app.post("/api/clients/:id/stop", async (request, reply) => {
+  const id = Number((request.params as { id: string }).id);
+  const existing = getClientById(id);
+  if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
+
+  await stopClientSession(id);
+  return { ok: true };
+});
+
+app.post("/api/clients/:id/restart", async (request, reply) => {
+  const id = Number((request.params as { id: string }).id);
+  const existing = getClientById(id);
+  if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
+
+  void restartClientSession(id);
   return { ok: true };
 });
 

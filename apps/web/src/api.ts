@@ -26,14 +26,25 @@ export async function createClientWithPdf(formData: FormData): Promise<ClientRec
   return data.client;
 }
 
-export async function uploadClientPdf(clientId: number, file: File): Promise<void> {
+export async function uploadClientPdfs(clientId: number, files: File[]): Promise<void> {
   const formData = new FormData();
-  formData.append("pdf", file);
+  for (const file of files) {
+    formData.append("pdf", file);
+  }
   const res = await fetch(`/api/clients/${clientId}/pdf`, {
     method: "POST",
     body: formData,
   });
-  if (!res.ok) throw new Error("Failed to upload PDF");
+  if (!res.ok) throw new Error("Failed to upload PDF(s)");
+}
+
+export async function uploadClientPdf(clientId: number, file: File): Promise<void> {
+  return uploadClientPdfs(clientId, [file]);
+}
+
+export async function deleteClientPdf(clientId: number, pdfId: number): Promise<void> {
+  const res = await fetch(`/api/clients/${clientId}/pdfs/${pdfId}`, { method: "DELETE" });
+  if (!res.ok) throw new Error("Failed to delete PDF");
 }
 
 export async function startClientSession(clientId: number): Promise<void> {
@@ -43,7 +54,22 @@ export async function startClientSession(clientId: number): Promise<void> {
 
 export async function continueClientSession(clientId: number): Promise<void> {
   const res = await fetch(`/api/clients/${clientId}/continue`, { method: "POST" });
-  if (!res.ok) throw new Error("Failed to continue session");
+  if (!res.ok) throw new Error("Failed to resume session");
+}
+
+export async function pauseClientSession(clientId: number): Promise<void> {
+  const res = await fetch(`/api/clients/${clientId}/pause`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to pause session");
+}
+
+export async function stopClientSession(clientId: number): Promise<void> {
+  const res = await fetch(`/api/clients/${clientId}/stop`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to stop session");
+}
+
+export async function restartClientSession(clientId: number): Promise<void> {
+  const res = await fetch(`/api/clients/${clientId}/restart`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to restart session");
 }
 
 export async function requestClientOtp(clientId: number): Promise<void> {

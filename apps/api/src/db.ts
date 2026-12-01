@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  ClientPdfRecord,
   ClientRecord,
   ClientStatus,
   CreateClientInput,
@@ -56,6 +57,37 @@ db.exec(`
     received_at TEXT NOT NULL,
     FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS client_pdfs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id INTEGER NOT NULL,
+    original_name TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL,
+    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
+  );
+`);
+
+function ensureColumn(table: string, column: string, definition: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+ensureColumn("clients", "mission", "TEXT NOT NULL DEFAULT 'Dhaka'");
+ensureColumn("clients", "email", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("clients", "ivac_password", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("clients", "slot_mode", "TEXT NOT NULL DEFAULT 'auto'");
+
+// Migrate legacy single-PDF columns into client_pdfs once if needed
+db.exec(`
+  INSERT INTO client_pdfs (client_id, original_name, stored_path, uploaded_at)
+  SELECT c.id, c.pdf_original_name, COALESCE(c.pdf_stored_path, ''), c.updated_at
+  FROM clients c
+  WHERE c.pdf_original_name IS NOT NULL
+    AND c.pdf_original_name != ''
+    AND NOT EXISTS (SELECT 1 FROM client_pdfs p WHERE p.client_id = c.id);
 `);
 
 function seedDemoDataIfEmpty() {
@@ -190,31 +222,39 @@ export function normalizePhone(raw: string): string {
 
 const ONLINE_WINDOW_MS = 20 * 60 * 1000;
 
+export function listClientPdfs(clientId: number): ClientPdfRecord[] {
+  const rows = db
+    .prepare("SELECT * FROM client_pdfs WHERE client_id = ? ORDER BY id ASC")
+    .all(clientId) as Record<string, unknown>[];
+
+  return rows.map((row) => ({
+    id: Number(row.id),
+    clientId: Number(row.client_id),
+    originalName: String(row.original_name),
+    storedPath: String(row.stored_path),
+    uploadedAt: String(row.uploaded_at),
+  }));
+}
+
 function mapClientRow(row: Record<string, unknown>): ClientRecord {
+  const id = Number(row.id);
   const lastHeartbeatAt = (row.last_heartbeat_at as string | null) ?? null;
   const appOnline =
     lastHeartbeatAt !== null &&
     Date.now() - new Date(lastHeartbeatAt).getTime() <= ONLINE_WINDOW_MS;
 
-  let preferredDates: string[] = [];
-  try {
-    preferredDates = JSON.parse((row.preferred_dates as string) || "[]");
-  } catch {
-    preferredDates = [];
-  }
+  const pdfs = listClientPdfs(id);
+  const latestPdf = pdfs.length > 0 ? pdfs[pdfs.length - 1] : null;
 
   return {
-    id: Number(row.id),
+    id,
     phone: String(row.phone),
     fullName: String(row.full_name),
-    webFileId: String(row.web_file_id ?? ""),
-    ivacCenter: String(row.ivac_center),
-    visaType: String(row.visa_type),
-    batchTag: String(row.batch_tag),
-    preferredDates,
+    hasPassword: Boolean(row.ivac_password && String(row.ivac_password).length > 0),
     selectedDate: (row.selected_date as string | null) ?? null,
-    pdfOriginalName: (row.pdf_original_name as string | null) ?? null,
-    pdfStoredPath: (row.pdf_stored_path as string | null) ?? null,
+    pdfOriginalName: latestPdf?.originalName ?? ((row.pdf_original_name as string | null) ?? null),
+    pdfStoredPath: latestPdf?.storedPath ?? ((row.pdf_stored_path as string | null) ?? null),
+    pdfs,
     status: row.status as ClientStatus,
     statusNote: (row.status_note as string | null) ?? null,
     deviceId: (row.device_id as string | null) ?? null,
@@ -251,56 +291,123 @@ export function getClientByPhone(phone: string): ClientRecord | null {
   return row ? mapClientRow(row) : null;
 }
 
+export function getClientPassword(id: number): string | null {
+  const row = db
+    .prepare("SELECT ivac_password FROM clients WHERE id = ?")
+    .get(id) as { ivac_password?: string } | undefined;
+  return row?.ivac_password ? String(row.ivac_password) : null;
+}
+
 export function createClient(
   input: CreateClientInput,
-  pdf?: { originalName: string; storedPath: string } | null,
+  pdfs: { originalName: string; storedPath: string }[] = [],
 ): ClientRecord {
   const now = new Date().toISOString();
+  const latestPdf = pdfs.length > 0 ? pdfs[pdfs.length - 1] : null;
   const stmt = db.prepare(`
     INSERT INTO clients (
-      phone, phone_normalized, full_name, web_file_id, ivac_center, visa_type,
-      batch_tag, preferred_dates, pdf_original_name, pdf_stored_path,
+      phone, phone_normalized, full_name, email, ivac_password,
+      web_file_id, mission, ivac_center, visa_type,
+      batch_tag, slot_mode, preferred_dates, pdf_original_name, pdf_stored_path,
       status, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?)
+    ) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?)
   `);
 
   const result = stmt.run(
     input.phone,
     normalizePhone(input.phone),
     input.fullName,
-    input.webFileId ?? "",
-    input.ivacCenter,
-    input.visaType,
-    input.batchTag,
-    JSON.stringify(input.preferredDates),
-    pdf?.originalName ?? null,
-    pdf?.storedPath ?? null,
+    input.ivacPassword,
+    "",
+    "",
+    "",
+    "",
+    "ivac 1",
+    "auto",
+    "[]",
+    latestPdf?.originalName ?? null,
+    latestPdf?.storedPath ?? null,
     input.notes ?? "",
     now,
     now,
   );
 
-  return getClientById(Number(result.lastInsertRowid))!;
+  const clientId = Number(result.lastInsertRowid);
+  if (pdfs.length > 0) {
+    const insertPdf = db.prepare(
+      "INSERT INTO client_pdfs (client_id, original_name, stored_path, uploaded_at) VALUES (?, ?, ?, ?)",
+    );
+    for (const file of pdfs) {
+      insertPdf.run(clientId, file.originalName, file.storedPath, now);
+    }
+  }
+
+  return getClientById(clientId)!;
 }
 
-export function attachPdf(id: number, originalName: string, storedPath: string): ClientRecord | null {
+export function addClientPdfs(
+  id: number,
+  files: { originalName: string; storedPath: string }[],
+): ClientRecord | null {
   const existing = getClientById(id);
   if (!existing) return null;
+  if (files.length === 0) return existing;
 
-  if (existing.pdfStoredPath && fs.existsSync(existing.pdfStoredPath)) {
+  const now = new Date().toISOString();
+  const insertPdf = db.prepare(
+    "INSERT INTO client_pdfs (client_id, original_name, stored_path, uploaded_at) VALUES (?, ?, ?, ?)",
+  );
+  for (const file of files) {
+    insertPdf.run(id, file.originalName, file.storedPath, now);
+  }
+
+  const latest = files[files.length - 1];
+  db.prepare(
+    "UPDATE clients SET pdf_original_name = ?, pdf_stored_path = ?, updated_at = ? WHERE id = ?",
+  ).run(latest.originalName, latest.storedPath, now, id);
+
+  return getClientById(id);
+}
+
+export function getClientPdfById(clientId: number, pdfId: number): ClientPdfRecord | null {
+  const row = db
+    .prepare("SELECT * FROM client_pdfs WHERE id = ? AND client_id = ?")
+    .get(pdfId, clientId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    clientId: Number(row.client_id),
+    originalName: String(row.original_name),
+    storedPath: String(row.stored_path),
+    uploadedAt: String(row.uploaded_at),
+  };
+}
+
+export function deleteClientPdf(clientId: number, pdfId: number): ClientRecord | null {
+  const pdf = getClientPdfById(clientId, pdfId);
+  if (!pdf) return null;
+
+  if (pdf.storedPath && fs.existsSync(pdf.storedPath)) {
     try {
-      fs.unlinkSync(existing.pdfStoredPath);
+      fs.unlinkSync(pdf.storedPath);
     } catch {
       // ignore cleanup error
     }
   }
 
+  db.prepare("DELETE FROM client_pdfs WHERE id = ? AND client_id = ?").run(pdfId, clientId);
+  const remaining = listClientPdfs(clientId);
+  const latest = remaining.length > 0 ? remaining[remaining.length - 1] : null;
   const now = new Date().toISOString();
   db.prepare(
     "UPDATE clients SET pdf_original_name = ?, pdf_stored_path = ?, updated_at = ? WHERE id = ?",
-  ).run(originalName, storedPath, now, id);
+  ).run(latest?.originalName ?? null, latest?.storedPath ?? null, now, clientId);
 
-  return getClientById(id);
+  return getClientById(clientId);
+}
+
+export function attachPdf(id: number, originalName: string, storedPath: string): ClientRecord | null {
+  return addClientPdfs(id, [{ originalName, storedPath }]);
 }
 
 export function updateClientStatus(
@@ -329,6 +436,15 @@ export function deleteClient(id: number): boolean {
   const existing = getClientById(id);
   if (!existing) return false;
 
+  for (const pdf of existing.pdfs) {
+    if (pdf.storedPath && fs.existsSync(pdf.storedPath)) {
+      try {
+        fs.unlinkSync(pdf.storedPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
   if (existing.pdfStoredPath && fs.existsSync(existing.pdfStoredPath)) {
     try {
       fs.unlinkSync(existing.pdfStoredPath);
@@ -337,6 +453,7 @@ export function deleteClient(id: number): boolean {
     }
   }
 
+  db.prepare("DELETE FROM client_pdfs WHERE client_id = ?").run(id);
   db.prepare("DELETE FROM sms_logs WHERE client_id = ?").run(id);
   const res = db.prepare("DELETE FROM clients WHERE id = ?").run(id);
   return res.changes > 0;

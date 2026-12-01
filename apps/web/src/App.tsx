@@ -9,10 +9,13 @@ import {
   FileText,
   MessageSquare,
   Moon,
+  Pause,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Smartphone,
+  Square,
   StepForward,
   Sun,
   Trash2,
@@ -23,11 +26,14 @@ import {
   continueClientSession,
   deleteClient,
   fetchClients,
+  pauseClientSession,
+  restartClientSession,
   startBatch,
   startClientSession,
+  stopClientSession,
   submitManualOtp,
   updateClientStatus,
-  uploadClientPdf,
+  uploadClientPdfs,
 } from "./api";
 import { AddClientModal } from "./components/AddClientModal";
 import { SmsDrawer } from "./components/SmsDrawer";
@@ -67,6 +73,11 @@ const STATUS_META: Record<ClientStatus, { label: string; classes: string }> = {
     label: "Completed",
     classes:
       "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300",
+  },
+  stopped: {
+    label: "Stopped",
+    classes:
+      "border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400",
   },
   failed: {
     label: "Failed",
@@ -172,8 +183,7 @@ export function App() {
       const q = search.toLowerCase();
       return (
         c.phone.toLowerCase().includes(q) ||
-        c.fullName.toLowerCase().includes(q) ||
-        c.ivacCenter.toLowerCase().includes(q)
+        c.fullName.toLowerCase().includes(q)
       );
     });
   }, [clients, search, statusFilter]);
@@ -220,7 +230,7 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors dark:bg-slate-950 dark:text-slate-100">
-      <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-7 sm:px-8">
+      <div className="w-full space-y-5 px-4 py-6 sm:px-6">
         {/* Top Bar */}
         <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3.5">
@@ -368,7 +378,7 @@ export function App() {
             <table className="w-full text-left text-sm">
               <thead className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
                 <tr>
-                  <th className="w-10 px-4 py-3">
+                  <th className="w-9 px-3 py-3">
                     <input
                       type="checkbox"
                       checked={
@@ -379,12 +389,12 @@ export function App() {
                       className="rounded border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900"
                     />
                   </th>
-                  <th className="px-4 py-3">Client</th>
-                  <th className="px-4 py-3">Center &amp; Dates</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Last Update</th>
-                  <th className="px-4 py-3">OTP</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
+                  <th className="px-3 py-3">Client</th>
+                  <th className="px-3 py-3">PDFs &amp; Slot</th>
+                  <th className="px-3 py-3">Status</th>
+                  <th className="px-3 py-3">Updated</th>
+                  <th className="px-3 py-3">OTP</th>
+                  <th className="px-3 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -400,8 +410,13 @@ export function App() {
                 ) : (
                   filteredClients.map((client) => {
                     const meta = STATUS_META[client.status];
-                    const isContinuing =
-                      client.status === "manual_action" || client.status === "logging_in";
+                    const isRunning =
+                      client.status === "logging_in" ||
+                      client.status === "waiting_otp" ||
+                      client.status === "logged_in" ||
+                      client.status === "selecting_slot";
+                    const isPaused = client.status === "manual_action";
+                    const isActiveSession = isRunning || isPaused;
                     const waitingOtp = client.status === "waiting_otp";
 
                     return (
@@ -409,7 +424,7 @@ export function App() {
                         key={client.id}
                         className="transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-900"
                       >
-                        <td className="px-4 py-3.5">
+                        <td className="px-3 py-3">
                           <input
                             type="checkbox"
                             checked={selectedIds.includes(client.id)}
@@ -419,9 +434,9 @@ export function App() {
                         </td>
 
                         {/* Client */}
-                        <td className="px-4 py-3.5">
-                          <div className="flex items-center gap-3">
-                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                        <td className="px-3 py-3">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                               #{client.id}
                             </div>
                             <div className="min-w-0">
@@ -453,50 +468,46 @@ export function App() {
                           </div>
                         </td>
 
-                        {/* Center & Priority Dates */}
-                        <td className="px-4 py-3.5">
-                          <div className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-200">
-                            {client.ivacCenter || "—"}
+                        {/* PDFs & Slot */}
+                        <td className="px-3 py-3">
+                          <div className="whitespace-nowrap text-xs font-medium text-slate-700 dark:text-slate-300">
+                            {client.pdfs.length > 0
+                              ? `${client.pdfs.length} PDF attached`
+                              : "No PDF"}
                           </div>
                           <div className="mt-1 flex flex-nowrap items-center gap-1.5">
-                            {client.preferredDates.slice(0, 3).map((d, idx) => (
-                              <span
-                                key={d}
-                                title={`Priority #${idx + 1}: ${d}`}
-                                className={`whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium ${
-                                  client.selectedDate === d
-                                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
-                                    : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                                }`}
-                              >
-                                {formatShortDate(d)}
-                              </span>
-                            ))}
-                            {client.preferredDates.length > 3 && (
-                              <span className="text-xs text-slate-400">
-                                +{client.preferredDates.length - 3}
-                              </span>
-                            )}
+                            <span className="whitespace-nowrap rounded-md bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-700 dark:bg-teal-500/15 dark:text-teal-300">
+                              {client.selectedDate
+                                ? `Booked: ${formatShortDate(client.selectedDate)}`
+                                : "Auto-pick"}
+                            </span>
                           </div>
                         </td>
 
-                        {/* Status */}
-                        <td className="px-4 py-3.5">
+                        {/* Status & Live Step */}
+                        <td className="max-w-[230px] px-3 py-3">
                           <span
-                            title={client.statusNote ?? undefined}
-                            className={`inline-block whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${meta.classes}`}
+                            className={`inline-block whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-semibold ${meta.classes}`}
                           >
                             {meta.label}
                           </span>
+                          {client.statusNote && (
+                            <div
+                              className="mt-1 truncate text-xs text-slate-500 dark:text-slate-400"
+                              title={client.statusNote}
+                            >
+                              {client.statusNote}
+                            </div>
+                          )}
                         </td>
 
                         {/* Last Update */}
-                        <td className="whitespace-nowrap px-4 py-3.5 text-xs text-slate-500 dark:text-slate-400">
+                        <td className="whitespace-nowrap px-3 py-3 text-xs text-slate-500 dark:text-slate-400">
                           {formatLastUpdate(client.updatedAt)}
                         </td>
 
                         {/* OTP (Auto from DB/App or Direct Paste when Waiting OTP) */}
-                        <td className="px-4 py-3.5">
+                        <td className="px-3 py-3">
                           {waitingOtp && !client.latestOtp ? (
                             <input
                               value={manualOtpMap[client.id] ?? ""}
@@ -542,17 +553,10 @@ export function App() {
                           )}
                         </td>
 
-                        {/* Actions (single clean row) */}
-                        <td className="px-4 py-3.5">
-                          <div className="flex flex-nowrap items-center justify-end gap-1.5">
-                            {isContinuing ? (
-                              <ActionButton
-                                label="Continue"
-                                primary
-                                icon={<StepForward className="h-3.5 w-3.5" />}
-                                onClick={() => continueClientSession(client.id)}
-                              />
-                            ) : (
+                        {/* Actions (compact, zero-overflow controls) */}
+                        <td className="px-3 py-3">
+                          <div className="flex flex-nowrap items-center justify-end gap-1">
+                            {!isActiveSession && (
                               <ActionButton
                                 label="Start"
                                 primary
@@ -560,44 +564,76 @@ export function App() {
                                 onClick={() => startClientSession(client.id)}
                               />
                             )}
+                            {isPaused && (
+                              <ActionButton
+                                label="Resume"
+                                primary
+                                icon={<StepForward className="h-3.5 w-3.5" />}
+                                onClick={() => continueClientSession(client.id)}
+                              />
+                            )}
+                            {isRunning && (
+                              <ActionButton
+                                label="Pause"
+                                icon={<Pause className="h-3.5 w-3.5" />}
+                                onClick={() => pauseClientSession(client.id)}
+                              />
+                            )}
+                            {isActiveSession && (
+                              <>
+                                <IconButton
+                                  title="Stop session"
+                                  icon={<Square className="h-3.5 w-3.5" />}
+                                  onClick={() => stopClientSession(client.id)}
+                                />
+                                <IconButton
+                                  title="Restart session"
+                                  icon={<RotateCcw className="h-3.5 w-3.5" />}
+                                  onClick={() => restartClientSession(client.id)}
+                                />
+                              </>
+                            )}
 
-                            <ActionButton
-                              label="SMS"
+                            <IconButton
+                              title="View SMS logs"
                               icon={<MessageSquare className="h-3.5 w-3.5" />}
                               onClick={() => setSmsClient(client)}
                             />
 
-                            {client.pdfOriginalName ? (
+                            {client.pdfs.length > 0 && (
                               <a
-                                href={`/api/clients/${client.id}/pdf`}
+                                href={`/api/clients/${client.id}/pdfs/${client.pdfs[client.pdfs.length - 1].id}`}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                                title={client.pdfOriginalName}
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                                title={client.pdfs.map((p) => p.originalName).join(", ")}
                               >
                                 <FileText className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                                PDF
+                                {client.pdfs.length}
                               </a>
-                            ) : (
-                              <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:border-teal-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
-                                <Upload className="h-3.5 w-3.5" />
-                                PDF
-                                <input
-                                  type="file"
-                                  accept="application/pdf,.pdf"
-                                  className="hidden"
-                                  onChange={(e) => {
-                                    const f = e.target.files?.[0];
-                                    if (f) void uploadClientPdf(client.id, f);
-                                  }}
-                                />
-                              </label>
                             )}
+                            <label
+                              className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50 p-1.5 text-slate-600 hover:border-teal-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                              title="Upload PDF(s)"
+                            >
+                              <Upload className="h-3.5 w-3.5" />
+                              <input
+                                type="file"
+                                multiple
+                                accept="application/pdf,.pdf"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const files = e.target.files ? Array.from(e.target.files) : [];
+                                  if (files.length > 0) void uploadClientPdfs(client.id, files);
+                                  e.target.value = "";
+                                }}
+                              />
+                            </label>
 
                             {client.status !== "completed" && (
-                              <ActionButton
-                                label="Done"
-                                icon={<Check className="h-3.5 w-3.5" />}
+                              <IconButton
+                                title="Mark completed"
+                                icon={<Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />}
                                 onClick={() =>
                                   updateClientStatus(client.id, "completed", "Slot confirmed")
                                 }
@@ -655,6 +691,27 @@ function KpiCard({
       <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{value}</div>
       <div className="mt-0.5 text-xs text-slate-500">{subtitle}</div>
     </div>
+  );
+}
+
+function IconButton({
+  title,
+  icon,
+  onClick,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+    >
+      {icon}
+    </button>
   );
 }
 

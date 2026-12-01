@@ -8,37 +8,15 @@ export const ClientStatus = z.enum([
   "selecting_slot",
   "manual_action",
   "completed",
+  "stopped",
   "failed",
 ]);
 export type ClientStatus = z.infer<typeof ClientStatus>;
 
-export const IvacCenterSchema = z.enum([
-  "Dhaka (JFP)",
-  "Dhaka (Gulshan)",
-  "Chattogram",
-  "Sylhet",
-  "Rajshahi",
-  "Khulna",
-  "Rangpur",
-  "Mymensingh",
-  "Barishal",
-  "Cumilla",
-  "Noakhali",
-  "Brahmanbaria",
-  "Satkhira",
-  "Bogura",
-  "Thakurgaon",
-]);
-export type IvacCenter = z.infer<typeof IvacCenterSchema>;
-
 export const CreateClientSchema = z.object({
   phone: z.string().trim().min(6, "Phone number must be at least 6 characters"),
   fullName: z.string().trim().min(1, "Client name is required"),
-  webFileId: z.string().trim().optional().default(""),
-  ivacCenter: z.string().trim().optional().default(""),
-  visaType: z.string().trim().optional().default("Tourist"),
-  batchTag: z.string().trim().optional().default("ivac 1"),
-  preferredDates: z.array(z.string().trim().min(1)).min(1, "Add at least one preferred date"),
+  ivacPassword: z.string().trim().min(1, "IVAC password is required"),
   notes: z.string().trim().optional().default(""),
 });
 export type CreateClientInput = z.infer<typeof CreateClientSchema>;
@@ -58,18 +36,23 @@ export const DeviceOtpSchema = z.object({
 });
 export type DeviceOtpInput = z.infer<typeof DeviceOtpSchema>;
 
+export interface ClientPdfRecord {
+  id: number;
+  clientId: number;
+  originalName: string;
+  storedPath: string;
+  uploadedAt: string;
+}
+
 export interface ClientRecord {
   id: number;
   phone: string;
   fullName: string;
-  webFileId: string;
-  ivacCenter: string;
-  visaType: string;
-  batchTag: string;
-  preferredDates: string[];
+  hasPassword: boolean;
   selectedDate: string | null;
   pdfOriginalName: string | null;
   pdfStoredPath: string | null;
+  pdfs: ClientPdfRecord[];
   status: ClientStatus;
   statusNote: string | null;
   deviceId: string | null;
