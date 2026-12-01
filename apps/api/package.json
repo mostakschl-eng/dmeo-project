@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "demo:portal": "node --import tsx src/mock-portal.ts",
     "build": "tsc --noEmit",
     "start": "node --import tsx src/index.ts",
     "test": "node --import tsx --test src/automation.test.ts",

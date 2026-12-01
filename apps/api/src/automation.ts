@@ -3,7 +3,9 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { getClientById, getClientPassword, updateClientStatus } from "./db.js";
 import { broadcastSse } from "./events.js";
 
-const IVAC_PORTAL_URL = "https://appointment.ivacbd.com/";
+function getPortalUrl(): string {
+  return process.env.IVAC_PORTAL_URL?.trim() || "https://appointment.ivacbd.com/";
+}
 
 interface ActiveSession {
   context: BrowserContext;
@@ -23,7 +25,7 @@ async function ensureBrowser(): Promise<Browser> {
     return sharedBrowser;
   }
   sharedBrowser = await chromium.launch({
-    headless: false,
+    headless: process.env.PLAYWRIGHT_HEADLESS === "true",
     args: ["--start-maximized"],
   });
   return sharedBrowser;
@@ -55,26 +57,46 @@ export function pickFirstAvailableDate(
 
 async function dismissPopups(page: Page): Promise<void> {
   const closeSelectors = [
+    '[role="dialog"] [aria-label*="close" i]',
+    '[role="dialog"] button:has-text("×")',
+    '[role="dialog"] button:has-text("✕")',
+    '[role="dialog"] button:has-text("Close")',
+    '[role="dialog"] button:has-text("OK")',
+    '[role="dialog"] button:has-text("I Understand")',
+    '[role="dialog"] button:has-text("Accept")',
+    '.modal.show [aria-label*="close" i]',
+    '.modal.show button:has-text("×")',
+    '.modal.show button.close',
     '.modal.show button:has-text("Close")',
     '.modal.show button:has-text("OK")',
     '.modal.show button:has-text("I Understand")',
     '.modal.show button:has-text("Accept")',
-    '.modal.show [aria-label="Close"]',
-    '.modal.show button.close',
-    '[role="dialog"] button:has-text("Close")',
-    '[role="dialog"] button:has-text("OK")',
-    '[role="dialog"] [aria-label="Close"]',
+    'button[aria-label*="close" i]',
+    'button:has-text("×")',
+    'button:has-text("✕")',
   ];
 
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 5; round++) {
     let closedAny = false;
     for (const sel of closeSelectors) {
-      const btn = page.locator(sel).first();
-      if ((await btn.count()) > 0 && (await btn.isVisible().catch(() => false))) {
-        await btn.click({ timeout: 2_000 }).catch(() => undefined);
-        await page.waitForTimeout(300);
-        closedAny = true;
+      const matches = page.locator(sel);
+      const count = await matches.count();
+      // Iterate from last to first so topmost stacked modals (e.g. Important Notice over Advisory) close first
+      for (let i = count - 1; i >= 0; i--) {
+        const btn = matches.nth(i);
+        if (await btn.isVisible().catch(() => false)) {
+          const clicked = await btn
+            .click({ timeout: 1_500 })
+            .then(() => true)
+            .catch(() => false);
+          if (clicked) {
+            await page.waitForTimeout(300);
+            closedAny = true;
+            break;
+          }
+        }
       }
+      if (closedAny) break;
     }
     if (!closedAny) break;
   }
@@ -87,6 +109,28 @@ async function clickFirstVisible(page: Page, selectors: string[]): Promise<boole
       await loc.click({ timeout: 5_000 }).catch(() => undefined);
       return true;
     }
+  }
+  return false;
+}
+
+async function waitAndClickFirst(
+  page: Page,
+  selectors: string[],
+  timeoutMs = 8_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    for (const sel of selectors) {
+      const loc = page.locator(sel).first();
+      if ((await loc.count()) > 0 && (await loc.isVisible().catch(() => false))) {
+        const enabled = await loc.isEnabled().catch(() => true);
+        if (enabled) {
+          await loc.click({ timeout: 5_000 }).catch(() => undefined);
+          return true;
+        }
+      }
+    }
+    await page.waitForTimeout(200);
   }
   return false;
 }
@@ -118,8 +162,20 @@ async function isVerificationPending(page: Page): Promise<boolean> {
       if (cfInput) {
         return cfInput.value.trim().length === 0;
       }
+      const turnstileWidget = document.querySelector(
+        'iframe[src*="turnstile" i], iframe[src*="challenges.cloudflare" i], [class*="turnstile" i], [id*="turnstile" i]',
+      );
       const text = document.body?.innerText ?? "";
-      return /verify\s*you\s*are\s*human|cloudflare/i.test(text);
+      if (turnstileWidget) {
+        return !/success!/i.test(text);
+      }
+      if (/verify\s*you\s*are\s*human/i.test(text)) {
+        return true;
+      }
+      if (/cloudflare/i.test(text) && !/success!/i.test(text)) {
+        return true;
+      }
+      return false;
     });
   } catch {
     return false;
@@ -308,9 +364,10 @@ export async function startClientSession(clientId: number): Promise<void> {
       sessions.delete(clientId);
     });
 
-    await page.goto(IVAC_PORTAL_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.goto(getPortalUrl(), { waitUntil: "domcontentloaded", timeout: 30_000 });
     if (session.aborted) return;
 
+    await page.waitForTimeout(400);
     await dismissPopups(page);
 
     const blocker = await inspectPageBlocker(page);
@@ -323,7 +380,7 @@ export async function startClientSession(clientId: number): Promise<void> {
     updateClientStatus(clientId, "logging_in", "Step 2/9: Opening Sign In & filling credentials...");
     broadcastSse({ type: "clients_updated" });
 
-    await clickFirstVisible(page, [
+    await waitAndClickFirst(page, [
       'a:has-text("Sign In")',
       'button:has-text("Sign In")',
       'a:has-text("Login")',
@@ -334,11 +391,18 @@ export async function startClientSession(clientId: number): Promise<void> {
 
     const password = getClientPassword(clientId) ?? "";
     const phoneInput = page
-      .locator('input[type="tel"], input[name*="mobile" i], input[name*="phone" i], input[id*="mobile" i]')
+      .locator(
+        'input[type="tel"], input[placeholder*="01"], input[name*="contact" i], input[id*="contact" i], input[name*="mobile" i], input[name*="phone" i], input[id*="mobile" i], input[id*="phone" i]',
+      )
       .first();
     const passInput = page.locator('input[type="password"]').first();
 
-    if ((await phoneInput.count()) > 0 && (await passInput.count()) > 0) {
+    const hasLoginInputs = await phoneInput
+      .waitFor({ state: "visible", timeout: 5_000 })
+      .then(() => true)
+      .catch(() => false);
+
+    if (hasLoginInputs && (await passInput.count()) > 0) {
       await phoneInput.fill(client.phone);
       if (password) await passInput.fill(password);
     } else {
@@ -356,28 +420,50 @@ export async function startClientSession(clientId: number): Promise<void> {
     updateClientStatus(clientId, "logging_in", "Step 3/9: Submitting Sign In...");
     broadcastSse({ type: "clients_updated" });
 
-    await clickFirstVisible(page, [
+    await waitAndClickFirst(page, [
       'button:has-text("Sign In Now")',
       'button:has-text("Sign In")',
       'button[type="submit"]',
     ]);
-    await page.waitForTimeout(1_000);
+    await page.waitForTimeout(800);
 
-    // Step 4: Verify OTP
+    // Step 4: Verify OTP (supports both 6-box single-digit inputs and single OTP input)
     const otp = await waitForClientOtp(clientId);
     if (session.aborted) return;
 
-    const otpInput = page
+    const otpBoxes = page.locator('input[maxlength="1"]:visible, input[data-otp-input]:visible');
+    const singleOtpInput = page
       .locator('input[name*="otp" i], input[id*="otp" i], input[placeholder*="otp" i]')
       .first();
-    if ((await otpInput.count()) > 0) {
-      await otpInput.fill(otp);
-      await clickFirstVisible(page, [
+
+    // Wait briefly for OTP inputs to appear
+    await Promise.race([
+      otpBoxes.first().waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined),
+      singleOtpInput.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined),
+    ]);
+
+    const boxCount = await otpBoxes.count();
+    if (boxCount >= 4) {
+      const digits = otp.trim().slice(0, boxCount);
+      for (let i = 0; i < digits.length; i++) {
+        await otpBoxes.nth(i).fill(digits[i] ?? "");
+      }
+      await waitAndClickFirst(page, [
+        'button:has-text("Verify OTP")',
         'button:has-text("Verify")',
         'button:has-text("Submit")',
         'button[type="submit"]',
       ]);
-      await page.waitForTimeout(1_200);
+      await page.waitForTimeout(1_000);
+    } else if ((await singleOtpInput.count()) > 0) {
+      await singleOtpInput.fill(otp);
+      await waitAndClickFirst(page, [
+        'button:has-text("Verify OTP")',
+        'button:has-text("Verify")',
+        'button:has-text("Submit")',
+        'button[type="submit"]',
+      ]);
+      await page.waitForTimeout(1_000);
     } else {
       await waitForContinue(
         clientId,
@@ -390,23 +476,22 @@ export async function startClientSession(clientId: number): Promise<void> {
     updateClientStatus(clientId, "logged_in", "Step 5/9: Closing popups & starting appointment...");
     broadcastSse({ type: "clients_updated" });
 
+    await page.waitForTimeout(400);
     await dismissPopups(page);
-    await clickFirstVisible(page, [
+    await waitAndClickFirst(page, [
       'a:has-text("Take Your Appointment")',
       'button:has-text("Take Your Appointment")',
       'a:has-text("Appointment")',
       'button:has-text("Appointment")',
     ]);
-    await page.waitForTimeout(800);
-    await clickFirstVisible(page, ['button:has-text("Next Step")', 'a:has-text("Next Step")']);
-    await page.waitForTimeout(600);
-    await clickFirstVisible(page, [
-      'button:has-text("Confirm and Continue")',
-      'button:has-text("Confirm & Continue")',
-    ]);
-    await page.waitForTimeout(800);
+    await waitAndClickFirst(page, ['button:has-text("Next Step")', 'a:has-text("Next Step")']);
+    await waitAndClickFirst(
+      page,
+      ['button:has-text("Confirm and Continue")', 'button:has-text("Confirm & Continue")'],
+      2_500,
+    );
 
-    // Step 6: Upload PDFs -> Confirm info -> Save and Continue
+    // Step 6: Upload PDFs -> Verification -> Confirm All Information is Correct -> Save and Continue
     const existingPdfs = client.pdfs.map((p) => p.storedPath).filter((p) => p && fs.existsSync(p));
     if (existingPdfs.length > 0) {
       updateClientStatus(
@@ -417,24 +502,50 @@ export async function startClientSession(clientId: number): Promise<void> {
       broadcastSse({ type: "clients_updated" });
 
       const fileInput = page.locator('input[type="file"]').first();
+      await fileInput.waitFor({ state: "attached", timeout: 8_000 }).catch(() => undefined);
       if ((await fileInput.count()) > 0) {
         await fileInput.setInputFiles(existingPdfs);
-        await page.waitForTimeout(1_000);
+        // Wait for "Uploading..." spinner to finish if present
+        await page
+          .locator('text=/Uploading\\.\\.\\./i')
+          .waitFor({ state: "hidden", timeout: 15_000 })
+          .catch(() => undefined);
+        await page.waitForTimeout(400);
       }
+
+      // 10.png also has a Cloudflare Turnstile widget
+      await waitForVerificationOrResume(clientId, page);
+      if (session.aborted) return;
 
       const confirmBox = page.locator('input[type="checkbox"]').first();
       if ((await confirmBox.count()) > 0 && !(await confirmBox.isChecked().catch(() => false))) {
         await confirmBox.check().catch(() => undefined);
       }
 
-      await clickFirstVisible(page, [
-        'button:has-text("Save and Continue")',
-        'button:has-text("Save & Continue")',
-      ]);
-      await page.waitForTimeout(1_000);
+      await waitAndClickFirst(
+        page,
+        [
+          'button:has-text("Confirm All Information is Correct")',
+          'button:has-text("Save and Continue")',
+          'button:has-text("Save & Continue")',
+        ],
+        8_000,
+      );
+      // If "Confirm All Information is Correct" leads to a "Save and Continue" step, click that too
+      await waitAndClickFirst(
+        page,
+        ['button:has-text("Save and Continue")', 'button:has-text("Save & Continue")'],
+        2_500,
+      );
+    } else {
+      await waitForContinue(
+        clientId,
+        "Paused at Step 6/9: No PDF attached for this client. Upload PDF in browser, then click Resume.",
+      );
+      if (session.aborted) return;
     }
 
-    // Step 7: Auto-select IVAC Center populated from PDF & Confirm
+    // Step 7: Select Mission & IVAC Center (supports both native <select> and custom dropdowns)
     updateClientStatus(
       clientId,
       "selecting_slot",
@@ -443,7 +554,7 @@ export async function startClientSession(clientId: number): Promise<void> {
     broadcastSse({ type: "clients_updated" });
 
     const centerSelect = page.locator('select[name*="center" i], select[id*="center" i], select').first();
-    if ((await centerSelect.count()) > 0) {
+    if ((await centerSelect.count()) > 0 && (await centerSelect.isVisible().catch(() => false))) {
       const options = await centerSelect.locator("option").all();
       for (const opt of options) {
         const val = (await opt.getAttribute("value")) ?? "";
@@ -452,15 +563,36 @@ export async function startClientSession(clientId: number): Promise<void> {
           break;
         }
       }
-      await page.waitForTimeout(400);
-      await clickFirstVisible(page, [
-        'button:has-text("Confirm")',
-        'button:has-text("Continue")',
-      ]);
-      await page.waitForTimeout(800);
+    } else {
+      // Custom dropdown UI (11.png): "Select a mission" / "Select your IVAC center"
+      const openedCenter = await waitAndClickFirst(
+        page,
+        [
+          'button:has-text("Select IVAC center")',
+          '[role="combobox"]:has-text("Select IVAC")',
+          'div[role="button"]:has-text("Select IVAC")',
+          'text="Select IVAC center"',
+        ],
+        4_000,
+      );
+      if (openedCenter) {
+        await page.waitForTimeout(300);
+        await waitAndClickFirst(
+          page,
+          ['[role="option"]', 'button:has-text("IVAC,")', 'li:has-text("IVAC,")', 'div:text-matches("^IVAC,", "i")'],
+          4_000,
+        );
+      }
     }
 
-    // Step 8: Date selection & availability retry loop
+    await waitAndClickFirst(page, [
+      'button:has-text("Confirm Mission & IVAC Center")',
+      'button:has-text("Confirm")',
+      'button:has-text("Continue")',
+    ]);
+    await page.waitForTimeout(600);
+
+    // Step 8: Date selection (supports both native <select> and calendar grid) & Verification
     updateClientStatus(
       clientId,
       "selecting_slot",
@@ -469,7 +601,7 @@ export async function startClientSession(clientId: number): Promise<void> {
     broadcastSse({ type: "clients_updated" });
 
     const dateSelect = page.locator('select[name*="date" i], select[id*="date" i]').first();
-    if ((await dateSelect.count()) > 0) {
+    if ((await dateSelect.count()) > 0 && (await dateSelect.isVisible().catch(() => false))) {
       const dateVals: string[] = [];
       for (const opt of await dateSelect.locator("option").all()) {
         const val = ((await opt.getAttribute("value")) ?? "").trim();
@@ -487,12 +619,52 @@ export async function startClientSession(clientId: number): Promise<void> {
         broadcastSse({ type: "clients_updated" });
 
         await dateSelect.selectOption(candidateDate).catch(() => undefined);
-        await clickFirstVisible(page, [
+        await waitForVerificationOrResume(clientId, page);
+        if (session.aborted) return;
+
+        await waitAndClickFirst(page, [
           'button:has-text("Continue Booking")',
           'button:has-text("Submit")',
           'button:has-text("Check")',
         ]);
-        await page.waitForTimeout(1_500);
+        await page.waitForTimeout(1_000);
+
+        const pageText = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+        const slotEmpty = /no\s*slot|slot.*not\s*available|empty|unavailable|full/i.test(pageText);
+        if (!slotEmpty) {
+          break;
+        }
+      }
+    } else {
+      // Calendar grid UI (12.png): clickable day buttons/cells
+      const dayButtons = page.locator(
+        'button[data-date]:not([disabled]), [role="gridcell"]:not([aria-disabled="true"]) button:not([disabled]), .calendar-day:not([disabled]), button:not([disabled]):text-matches("^([1-9]|[12][0-9]|3[01])$")',
+      );
+      await dayButtons.first().waitFor({ state: "visible", timeout: 6_000 }).catch(() => undefined);
+      const dayCount = await dayButtons.count();
+      for (let i = 0; i < dayCount; i++) {
+        if (session.aborted) return;
+        const btn = dayButtons.nth(i);
+        const label = ((await btn.innerText().catch(() => "")) || (await btn.getAttribute("data-date")) || "").trim();
+        updateClientStatus(
+          clientId,
+          "selecting_slot",
+          `Step 8/9: Trying calendar date ${label}...`,
+          label,
+        );
+        broadcastSse({ type: "clients_updated" });
+
+        await btn.click({ timeout: 3_000 }).catch(() => undefined);
+        // 12.png also has a Cloudflare Turnstile widget
+        await waitForVerificationOrResume(clientId, page);
+        if (session.aborted) return;
+
+        await waitAndClickFirst(page, [
+          'button:has-text("Continue Booking")',
+          'button:has-text("Submit")',
+          'button:has-text("Check")',
+        ]);
+        await page.waitForTimeout(1_000);
 
         const pageText = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
         const slotEmpty = /no\s*slot|slot.*not\s*available|empty|unavailable|full/i.test(pageText);
@@ -573,4 +745,11 @@ export async function closeClientSession(clientId: number): Promise<void> {
   rejectPendingWaiters(session, "Session closed");
   await session.context.close().catch(() => undefined);
   sessions.delete(clientId);
+}
+
+export async function closeSharedBrowser(): Promise<void> {
+  if (sharedBrowser) {
+    await sharedBrowser.close().catch(() => undefined);
+    sharedBrowser = null;
+  }
 }
