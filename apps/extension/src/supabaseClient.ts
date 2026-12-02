@@ -15,7 +15,7 @@ declare const __IVAC_OPERATOR_EMAIL__: string;
 declare const __IVAC_OPERATOR_PASSWORD__: string;
 
 const PDF_BUCKET = "client-pdfs";
-const ONLINE_WINDOW_MS = 20 * 60 * 1000;
+const ONLINE_WINDOW_MS = 15 * 60 * 1000;
 const KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 export function normalizePhone(raw: string): string {
@@ -42,21 +42,77 @@ function isOnline(lastHeartbeatAt: string | null): boolean {
 let cachedClient: SupabaseClient | null = null;
 let authPromise: Promise<void> | null = null;
 
-export async function getSupabaseClient(): Promise<SupabaseClient> {
+const chromeAuthStorage = {
+  getItem: async (key: string): Promise<string | null> => {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      const res = await chrome.storage.local.get(key);
+      return (res[key] as string | undefined) ?? null;
+    }
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  },
+  setItem: async (key: string, value: string): Promise<void> => {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      await chrome.storage.local.set({ [key]: value });
+      return;
+    }
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  },
+  removeItem: async (key: string): Promise<void> => {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      await chrome.storage.local.remove(key);
+      return;
+    }
+    if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+  },
+};
+
+export function getSupabaseInstance(): SupabaseClient {
   if (!cachedClient) {
     cachedClient = createSbClient(__IVAC_SUPABASE_URL__, __IVAC_SUPABASE_ANON_KEY__, {
       auth: {
+        storage: chromeAuthStorage,
         persistSession: true,
         autoRefreshToken: true,
+        detectSessionInUrl: false,
       },
     });
   }
+  return cachedClient;
+}
+
+export async function getAuthSession() {
+  const sb = getSupabaseInstance();
+  const { data, error } = await sb.auth.getSession();
+  if (error) throw new Error(error.message);
+  return data.session;
+}
+
+export async function signInOperator(email: string, password: string) {
+  const sb = getSupabaseInstance();
+  const { data, error } = await sb.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error) throw new Error(error.message);
+  authPromise = Promise.resolve();
+  return data.session;
+}
+
+export async function signOutOperator() {
+  const sb = getSupabaseInstance();
+  authPromise = null;
+  const { error } = await sb.auth.signOut();
+  if (error) throw new Error(error.message);
+}
+
+export async function getSupabaseClient(): Promise<SupabaseClient> {
+  const sb = getSupabaseInstance();
 
   if (!authPromise) {
     authPromise = (async () => {
-      const { data } = await cachedClient!.auth.getSession();
+      const { data } = await sb.auth.getSession();
       if (!data.session && __IVAC_OPERATOR_EMAIL__ && __IVAC_OPERATOR_PASSWORD__) {
-        const { error } = await cachedClient!.auth.signInWithPassword({
+        const { error } = await sb.auth.signInWithPassword({
           email: __IVAC_OPERATOR_EMAIL__,
           password: __IVAC_OPERATOR_PASSWORD__,
         });
@@ -69,7 +125,7 @@ export async function getSupabaseClient(): Promise<SupabaseClient> {
   }
 
   await authPromise;
-  return cachedClient;
+  return sb;
 }
 
 interface ActivityRow {
@@ -130,7 +186,11 @@ function mapClientRow(row: Record<string, unknown>, act: ActivityRow | undefined
   };
 }
 
-function mapDeviceKeyRow(row: Record<string, unknown>): DeviceKeyRecord {
+function mapDeviceKeyRow(
+  row: Record<string, unknown>,
+  act?: { last_heartbeat_at: string | null },
+): DeviceKeyRecord {
+  const lastHeartbeatAt = act?.last_heartbeat_at ?? null;
   return {
     id: Number(row.id),
     phone: String(row.phone),
@@ -139,6 +199,8 @@ function mapDeviceKeyRow(row: Record<string, unknown>): DeviceKeyRecord {
     label: String(row.label ?? ""),
     deviceId: (row.device_id as string | null) ?? null,
     isActive: Boolean(row.is_active),
+    appOnline: isOnline(lastHeartbeatAt),
+    lastHeartbeatAt,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -361,6 +423,20 @@ export async function submitManualOtp(client: ClientRecord, otp: string): Promis
   if (error) throw new Error(error.message);
 }
 
+export async function clearClientOtp(client: ClientRecord): Promise<void> {
+  const sb = await getSupabaseClient();
+  const norm = normalizePhone(client.phone);
+  const { error } = await sb
+    .from("device_activity")
+    .update({
+      latest_otp: null,
+      latest_otp_at: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("phone_normalized", norm);
+  if (error) throw new Error(error.message);
+}
+
 export async function fetchSmsLogs(client: ClientRecord): Promise<SmsLogRecord[]> {
   const sb = await getSupabaseClient();
   const norm = normalizePhone(client.phone);
@@ -387,12 +463,20 @@ export async function fetchSmsLogs(client: ClientRecord): Promise<SmsLogRecord[]
 
 export async function fetchDeviceKeys(): Promise<DeviceKeyRecord[]> {
   const sb = await getSupabaseClient();
-  const { data, error } = await sb
-    .from("device_keys")
-    .select("*")
-    .order("updated_at", { ascending: false });
+  const [{ data, error }, { data: actRows }] = await Promise.all([
+    sb.from("device_keys").select("*").order("updated_at", { ascending: false }),
+    sb.from("device_activity").select("phone_normalized, last_heartbeat_at"),
+  ]);
   if (error) throw new Error(error.message);
-  return (data ?? []).map(mapDeviceKeyRow);
+  const actMap = new Map<string, { last_heartbeat_at: string | null }>();
+  for (const a of actRows ?? []) {
+    actMap.set(String(a.phone_normalized), {
+      last_heartbeat_at: (a.last_heartbeat_at as string | null) ?? null,
+    });
+  }
+  return (data ?? []).map((row) =>
+    mapDeviceKeyRow(row, actMap.get(String(row.phone_normalized ?? ""))),
+  );
 }
 
 export async function generateDeviceKey(phone: string, label = ""): Promise<DeviceKeyRecord> {

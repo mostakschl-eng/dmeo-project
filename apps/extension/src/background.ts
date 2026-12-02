@@ -15,6 +15,7 @@ export interface TabAutomationSession {
   preferredDates: string[];
   pdfs: Array<{ originalName: string; storedPath: string }>;
   active: boolean;
+  paused?: boolean;
 }
 
 const SESSION_STORAGE_KEY = "ivac_tab_sessions";
@@ -71,8 +72,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         pdfs: Array<{ originalName: string; storedPath: string }>;
       };
       const password = await getClientPassword(client.id);
+      const targetUrl =
+        typeof msg.portalUrl === "string" && msg.portalUrl.trim()
+          ? msg.portalUrl.trim()
+          : "http://127.0.0.1:4199/";
       const tab = await chrome.tabs.create({
-        url: "https://appointment.ivacbd.com/",
+        url: targetUrl,
         active: Boolean(msg.focusTab),
       });
       if (tab.id !== undefined) {
@@ -90,11 +95,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             storedPath: p.storedPath,
           })),
           active: true,
+          paused: false,
         };
         await setSessions(sessions);
-        await updateClientStatus(client.id, "logging_in", "Extension opened IVAC tab...");
+        await updateClientStatus(client.id, "logging_in", "Step 1/9");
       }
       return { ok: true, tabId: tab.id };
+    }
+
+    if (msg?.type === "PAUSE_CLIENT_TAB") {
+      const clientId = Number(msg.clientId);
+      const sessions = await getSessions();
+      for (const sess of Object.values(sessions)) {
+        if (sess.clientId === clientId) {
+          sess.paused = true;
+        }
+      }
+      await setSessions(sessions);
+      await updateClientStatus(clientId, "stopped", "Paused");
+      return { ok: true };
+    }
+
+    if (msg?.type === "RESUME_CLIENT_TAB") {
+      const clientId = Number(msg.clientId);
+      const sessions = await getSessions();
+      let foundTabId: number | null = null;
+      for (const [tabId, sess] of Object.entries(sessions)) {
+        if (sess.clientId === clientId) {
+          sess.paused = false;
+          sess.active = true;
+          foundTabId = Number(tabId);
+        }
+      }
+      if (foundTabId !== null) {
+        await setSessions(sessions);
+        await updateClientStatus(clientId, "logging_in", "Resumed");
+        try {
+          await chrome.tabs.update(foundTabId, { active: true });
+        } catch {
+          // tab may have been closed
+        }
+        return { ok: true, resumedExisting: true };
+      }
+      return { ok: false, resumedExisting: false };
     }
 
     if (msg?.type === "STOP_CLIENT_TAB") {
@@ -106,7 +149,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       await setSessions(sessions);
-      await updateClientStatus(clientId, "stopped", "Stopped by operator");
+      await updateClientStatus(clientId, "stopped", "Paused");
+      return { ok: true };
+    }
+
+    if (msg?.type === "RESET_CLIENT_TAB") {
+      const clientId = Number(msg.clientId);
+      const sessions = await getSessions();
+      for (const [tabId, sess] of Object.entries(sessions)) {
+        if (sess.clientId === clientId) {
+          delete sessions[tabId];
+        }
+      }
+      await setSessions(sessions);
+      await updateClientStatus(clientId, "created", "");
+      return { ok: true };
+    }
+
+    if (msg?.type === "COMPLETE_CLIENT_TAB") {
+      const clientId = Number(msg.clientId);
+      const sessions = await getSessions();
+      for (const [tabId, sess] of Object.entries(sessions)) {
+        if (sess.clientId === clientId) {
+          delete sessions[tabId];
+        }
+      }
+      await setSessions(sessions);
+      await updateClientStatus(clientId, "completed", "");
+      return { ok: true };
+    }
+
+    if (msg?.type === "END_TAB_SESSION") {
+      const tabId = sender.tab?.id;
+      if (tabId !== undefined) {
+        const sessions = await getSessions();
+        if (sessions[String(tabId)]) {
+          delete sessions[String(tabId)];
+          await setSessions(sessions);
+        }
+      }
       return { ok: true };
     }
 
@@ -135,11 +216,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .eq("phone_normalized", String(msg.phoneNormalized))
         .maybeSingle();
 
-      if (data?.latest_otp && data?.latest_otp_at) {
-        const ageMs = Date.now() - Date.parse(String(data.latest_otp_at));
-        if (Number.isFinite(ageMs) && ageMs <= 3 * 60 * 1000) {
-          return { otp: String(data.latest_otp) };
-        }
+      if (data?.latest_otp && String(data.latest_otp).trim()) {
+        return { otp: String(data.latest_otp).trim() };
       }
       return { otp: null };
     }

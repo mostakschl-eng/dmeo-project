@@ -4,6 +4,14 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function safeSendMessage<T = unknown>(msg: unknown): Promise<T | null> {
+  try {
+    return (await chrome.runtime.sendMessage(msg)) as T;
+  } catch {
+    return null;
+  }
+}
+
 function isVisible(el: Element | null): el is HTMLElement {
   if (!el || !(el instanceof HTMLElement)) return false;
   const style = window.getComputedStyle(el);
@@ -139,7 +147,7 @@ async function updateStatus(
   statusNote: string,
   selectedDate?: string,
 ): Promise<void> {
-  await chrome.runtime.sendMessage({
+  await safeSendMessage({
     type: "UPDATE_STATUS",
     clientId,
     status,
@@ -149,9 +157,9 @@ async function updateStatus(
 }
 
 async function runAutomation(): Promise<void> {
-  const res = (await chrome.runtime.sendMessage({ type: "GET_TAB_SESSION" })) as {
-    session: TabAutomationSession | null;
-  };
+  const res = await safeSendMessage<{ session: TabAutomationSession | null }>({
+    type: "GET_TAB_SESSION",
+  });
   const session = res?.session;
   if (!session || !session.active) return;
 
@@ -161,18 +169,24 @@ async function runAutomation(): Promise<void> {
   let selectedCenter = false;
   const triedDates = new Set<string>();
   let lastStatusNote = "";
+  let lastProgressAt = Date.now();
 
   const report = async (status: string, note: string, selectedDate?: string) => {
     if (note === lastStatusNote) return;
     lastStatusNote = note;
+    lastProgressAt = Date.now();
     await updateStatus(session.clientId, status, note, selectedDate);
   };
 
   while (true) {
-    const check = (await chrome.runtime.sendMessage({ type: "GET_TAB_SESSION" })) as {
-      session: TabAutomationSession | null;
-    };
+    const check = await safeSendMessage<{ session: TabAutomationSession | null }>({
+      type: "GET_TAB_SESSION",
+    });
     if (!check?.session?.active) break;
+    if (check.session.paused) {
+      await sleep(1_000);
+      continue;
+    }
 
     if (dismissPopups()) {
       await sleep(400);
@@ -187,6 +201,22 @@ async function runAutomation(): Promise<void> {
       );
       await sleep(1_200);
       continue;
+    }
+
+    // Step 9: Payment stop check (run before slot/button steps so dashboard updates immediately)
+    const bodyText = (document.body?.innerText || "").toLowerCase();
+    if (
+      bodyText.includes("payment & final confirmation") ||
+      bodyText.includes("slot reserved") ||
+      bodyText.includes("complete payment") ||
+      bodyText.includes("pay now") ||
+      bodyText.includes("bkash") ||
+      bodyText.includes("nagad") ||
+      (bodyText.includes("payment") && bodyText.includes("bdt"))
+    ) {
+      await report("manual_action", "Step 9/9: Payment page reached — complete payment in browser.");
+      await safeSendMessage({ type: "END_TAB_SESSION" });
+      break;
     }
 
     // Check post-login / booking flow buttons BEFORE landing Sign In
@@ -251,10 +281,10 @@ async function runAutomation(): Promise<void> {
 
     if ((otpBoxes.length >= 4 || singleOtpInput) && !filledOtp) {
       await report("waiting_otp", "Step 4/9: Waiting for OTP from Android app / Supabase...");
-      const otpRes = (await chrome.runtime.sendMessage({
+      const otpRes = await safeSendMessage<{ otp: string | null }>({
         type: "GET_LATEST_OTP",
         phoneNormalized: session.phoneNormalized,
-      })) as { otp: string | null };
+      });
 
       if (otpRes?.otp) {
         const otp = otpRes.otp.trim();
@@ -291,10 +321,12 @@ async function runAutomation(): Promise<void> {
       }
 
       await report("logged_in", `Step 6/9: Uploading ${session.pdfs.length} PDF(s)...`);
-      const pdfRes = (await chrome.runtime.sendMessage({
+      const pdfRes = await safeSendMessage<{
+        files: Array<{ name: string; base64: string }>;
+      }>({
         type: "FETCH_CLIENT_PDFS",
         pdfs: session.pdfs,
-      })) as { files: Array<{ name: string; base64: string }> };
+      });
 
       if (pdfRes?.files?.length) {
         const dt = new DataTransfer();
@@ -387,15 +419,24 @@ async function runAutomation(): Promise<void> {
     } else {
       const dayButtons = Array.from(
         document.querySelectorAll<HTMLButtonElement>(
-          'button[data-date]:not([disabled]), [role="gridcell"]:not([aria-disabled="true"]) button:not([disabled]), .calendar-day:not([disabled])',
+          'button[data-date]:not([disabled]), [role="gridcell"]:not([aria-disabled="true"]) button:not([disabled]), .calendar-day:not([disabled]), .cal-day:not([disabled])',
         ),
       ).filter(isVisible);
-      const nextDay = dayButtons.find((btn) => {
-        const label = (btn.innerText || btn.getAttribute("data-date") || "").trim();
+      const getLabel = (btn: HTMLButtonElement) =>
+        (btn.getAttribute("data-date") || btn.innerText || "").trim();
+      const orderedButtons =
+        session.slotMode === "preferred" && session.preferredDates.length > 0
+          ? [
+              ...dayButtons.filter((b) => session.preferredDates.includes(getLabel(b))),
+              ...dayButtons.filter((b) => !session.preferredDates.includes(getLabel(b))),
+            ]
+          : dayButtons;
+      const nextDay = orderedButtons.find((btn) => {
+        const label = getLabel(btn);
         return label && !triedDates.has(label);
       });
       if (nextDay) {
-        const label = (nextDay.innerText || nextDay.getAttribute("data-date") || "").trim();
+        const label = getLabel(nextDay);
         triedDates.add(label);
         await report("selecting_slot", `Step 8/9: Trying calendar date ${label}...`, label);
         nextDay.click();
@@ -407,18 +448,6 @@ async function runAutomation(): Promise<void> {
         }
         continue;
       }
-    }
-
-    // Step 9: Payment stop check
-    const bodyText = (document.body?.innerText || "").toLowerCase();
-    if (
-      bodyText.includes("pay now") ||
-      bodyText.includes("bkash") ||
-      bodyText.includes("nagad") ||
-      (bodyText.includes("payment") && bodyText.includes("bdt"))
-    ) {
-      await report("manual_action", "Step 9/9: Payment page reached — complete payment in browser.");
-      break;
     }
 
     // Advance standard step buttons (Steps 5, 6, 7)
@@ -436,12 +465,19 @@ async function runAutomation(): Promise<void> {
     ]);
     if (nextBtn) {
       nextBtn.click();
+      lastProgressAt = Date.now();
       await sleep(1_200);
       continue;
+    }
+
+    if (Date.now() - lastProgressAt > 12_000) {
+      await report("manual_action", "Needs manual input in browser");
     }
 
     await sleep(1_200);
   }
 }
 
-void runAutomation();
+void runAutomation().catch(() => {
+  // ignore extension reload / closed-tab messaging errors
+});

@@ -25,37 +25,54 @@ const DEMO_HTML = `<!doctype html>
   <title>Indian Visa Application Center - Demo Portal</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; background: #1e293b; color: #0f172a; min-height: 100vh; }
-    .topbar { background: #232c68; color: #fff; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
-    .btn-pill { background: #fff; color: #ea580c; border: none; border-radius: 999px; padding: 8px 18px; font-weight: 600; cursor: pointer; }
-    .btn-orange { background: #f97316; color: #fff; border: none; border-radius: 999px; padding: 12px 24px; font-weight: 600; cursor: pointer; width: 100%; font-size: 15px; }
+    body { margin: 0; background: linear-gradient(160deg, #132a24 0%, #1e293b 60%, #2b2118 100%); color: #0f172a; min-height: 100vh; }
+    .topbar { background: #232c68; color: #fff; padding: 12px 28px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); }
+    .btn-pill { background: #fff; color: #ea580c; border: none; border-radius: 999px; padding: 6px 8px 6px 18px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+    .btn-pill-arrow { background: #ff751a; color: #fff; width: 24px; height: 24px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; }
+    .btn-orange { background: #ff751a; color: #fff; border: none; border-radius: 999px; padding: 14px 26px; font-weight: 600; cursor: pointer; width: 100%; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+    .btn-orange:hover:not(:disabled) { background: #ea580c; }
     .btn-orange:disabled { opacity: 0.5; cursor: not-allowed; }
     .hero { text-align: center; color: #fff; padding: 90px 20px; }
-    .card { max-width: 520px; margin: 40px auto; background: #fff; border-radius: 16px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.3); }
-    .field { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; }
+    .card { max-width: 660px; margin: 36px auto; background: #fff; border-radius: 22px; padding: 32px; box-shadow: 0 24px 60px rgba(0,0,0,0.42); }
+    .field { border: 1px solid #e2e8f0; border-radius: 14px; padding: 12px 16px; margin-bottom: 14px; }
     .field label { display: block; font-size: 12px; color: #64748b; margin-bottom: 4px; }
     .field input { border: none; outline: none; width: 100%; font-size: 15px; }
-    .otp-row { display: flex; gap: 8px; justify-content: center; margin: 18px 0; }
-    .otp-row input { width: 44px; height: 48px; text-align: center; font-size: 20px; border: 1px solid #cbd5e1; border-radius: 10px; }
-    .cf-box { border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; margin: 14px 0; display: flex; justify-content: space-between; align-items: center; background: #f8fafc; }
-    .modal-backdrop { position: fixed; inset: 0; background: rgba(15,23,42,0.7); display: flex; align-items: center; justify-content: center; z-index: 50; }
-    .modal-card { background: #fff; border-radius: 16px; padding: 24px; max-width: 520px; width: 92%; position: relative; }
-    .modal-close { position: absolute; top: 14px; right: 14px; border: none; background: #f1f5f9; border-radius: 999px; width: 32px; height: 32px; cursor: pointer; font-size: 16px; }
-    .dropdown-btn { width: 100%; text-align: left; padding: 14px; border: 1px solid #cbd5e1; border-radius: 10px; background: #fff; cursor: pointer; margin-bottom: 10px; font-size: 15px; }
-    .dropdown-list { border: 1px solid #cbd5e1; border-radius: 10px; margin-bottom: 14px; overflow: hidden; }
-    .dropdown-item { padding: 12px 14px; cursor: pointer; background: #fff; border-bottom: 1px solid #f1f5f9; }
+    .otp-row { display: flex; gap: 10px; justify-content: center; margin: 20px 0; }
+    .otp-row input { width: 48px; height: 52px; text-align: center; font-size: 20px; border: 1px solid #cbd5e1; border-radius: 12px; }
+    .cf-box { border: 1px solid #d1d5db; border-radius: 6px; padding: 12px 16px; margin: 16px 0; display: flex; justify-content: space-between; align-items: center; background: #fafafa; max-width: 310px; }
+    .info-banner { background: #ecfdf5; border-left: 3px solid #064e3b; color: #064e3b; padding: 12px 16px; border-radius: 10px; margin: 16px 0; font-size: 13px; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(15,23,42,0.72); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 50; }
+    .modal-card { background: #fff; border-radius: 18px; padding: 44px 32px 28px; max-width: 760px; width: 92%; max-height: 86vh; overflow-y: auto; position: relative; box-shadow: 0 25px 60px rgba(0,0,0,0.42); }
+    .modal-card h3 { margin: 0 0 14px; text-align: center; color: #0f3d33; font-size: 22px; }
+    .modal-card ul { margin: 0; padding-left: 20px; color: #334155; line-height: 1.75; font-size: 15px; }
+    .modal-close { position: absolute; top: 14px; right: 14px; border: none; background: #f1f5f9; border-radius: 999px; width: 34px; height: 34px; cursor: pointer; font-size: 18px; color: #475569; }
+    .advisory-box { border: 1px solid #fdba74; border-radius: 14px; overflow: hidden; background: #fffaf5; }
+    .advisory-head { background: #ff6b1a; color: #fff; padding: 18px 22px; }
+    .advisory-badge { display: inline-block; background: #fff; color: #ff6b1a; font-size: 11px; font-weight: 700; padding: 2px 10px; border-radius: 999px; margin-bottom: 8px; }
+    .advisory-title { margin: 0; font-size: 17px; font-weight: 700; line-height: 1.35; }
+    .advisory-body { padding: 20px 24px; }
+    .advisory-thanks { text-align: center; font-weight: 700; color: #0f172a; margin: 18px 0 14px; font-size: 14px; }
+    .dropdown-btn { width: 100%; text-align: left; padding: 16px; border: 1px solid #cbd5e1; border-radius: 14px; background: #fff; cursor: pointer; margin-bottom: 12px; font-size: 15px; font-weight: 500; }
+    .dropdown-list { border: 1px solid #cbd5e1; border-radius: 14px; margin-bottom: 16px; overflow: hidden; }
+    .dropdown-item { padding: 14px 16px; cursor: pointer; background: #fff; border-bottom: 1px solid #f1f5f9; }
     .dropdown-item:hover { background: #fff7ed; }
-    .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin: 16px 0; }
-    .cal-day { padding: 10px 0; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; cursor: pointer; }
-    .cal-day.selected { background: #f97316; color: #fff; border-color: #f97316; }
+    .cal-box { border: 1px solid #e2e8f0; border-radius: 16px; padding: 16px; margin-bottom: 14px; }
+    .cal-weekdays { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; font-size: 12px; font-weight: 600; color: #64748b; padding-bottom: 10px; border-bottom: 1px solid #f1f5f9; margin-bottom: 10px; }
+    .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
+    .cal-day { padding: 10px 0; border: 1px solid transparent; border-radius: 10px; background: #fff; cursor: pointer; font-size: 14px; color: #0f172a; }
+    .cal-day:hover:not(:disabled) { background: #fff7ed; border-color: #fdba74; }
+    .cal-day:disabled { color: #cbd5e1; cursor: not-allowed; }
+    .cal-day.selected { background: #ff751a; color: #fff; border-color: #ff751a; font-weight: 600; }
     .hidden { display: none !important; }
-    .error-banner { background: #fee2e2; color: #991b1b; padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; }
+    .error-banner { background: #fee2e2; color: #991b1b; padding: 10px 14px; border-radius: 10px; margin-bottom: 12px; font-size: 13px; }
+    .pay-methods { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0; }
+    .pay-card { border: 1px solid #e2e8f0; border-radius: 14px; padding: 14px; text-align: center; font-weight: 600; background: #f8fafc; }
   </style>
 </head>
 <body>
   <div class="topbar">
     <strong>INDIAN VISA APPLICATION CENTER (DEMO)</strong>
-    <button id="nav-signin" class="btn-pill" onclick="goSignIn()">Sign In</button>
+    <button id="nav-signin" class="btn-pill" onclick="goSignIn()">Sign In <span class="btn-pill-arrow">→</span></button>
   </div>
 
   <!-- View 1: Landing -->
@@ -160,12 +177,35 @@ const DEMO_HTML = `<!doctype html>
   <div id="view-date" class="card hidden">
     <h2>Select Appointment Date</h2>
     <div id="slot-error" class="error-banner hidden">No slot available for selected date. Please try another date.</div>
-    <div class="cal-grid" id="cal-grid">
-      <button class="cal-day" disabled>14</button>
-      <button class="cal-day" onclick="pickDate('15', this)">15</button>
-      <button class="cal-day" onclick="pickDate('16', this)">16</button>
-      <button class="cal-day" onclick="pickDate('17', this)">17</button>
+    <div class="cal-box">
+      <div class="cal-weekdays">
+        <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
+      </div>
+      <div class="cal-grid" id="cal-grid">
+        <span></span><span></span>
+        <button class="cal-day" disabled>1</button>
+        <button class="cal-day" disabled>2</button>
+        <button class="cal-day" disabled>3</button>
+        <button class="cal-day" disabled>4</button>
+        <button class="cal-day" disabled>5</button>
+        <button class="cal-day" disabled>6</button>
+        <button class="cal-day" disabled>7</button>
+        <button class="cal-day" disabled>8</button>
+        <button class="cal-day" disabled>9</button>
+        <button class="cal-day" disabled>10</button>
+        <button class="cal-day" disabled>11</button>
+        <button class="cal-day" disabled>12</button>
+        <button class="cal-day" disabled>13</button>
+        <button class="cal-day" disabled>14</button>
+        <button class="cal-day" data-date="15" onclick="pickDate('15', this)">15</button>
+        <button class="cal-day" data-date="16" onclick="pickDate('16', this)">16</button>
+        <button class="cal-day" data-date="17" onclick="pickDate('17', this)">17</button>
+        <button class="cal-day" data-date="18" onclick="pickDate('18', this)">18</button>
+        <button class="cal-day" data-date="19" onclick="pickDate('19', this)">19</button>
+        <button class="cal-day" data-date="20" onclick="pickDate('20', this)">20</button>
+      </div>
     </div>
+    <div class="info-banner">Your payment invoice will be sent to your registered email address shortly.</div>
     <div class="cf-box" id="cf-date">
       <span id="cf-date-status">Verifying...</span>
       <span>CLOUDFLARE</span>
@@ -177,15 +217,33 @@ const DEMO_HTML = `<!doctype html>
   <!-- View 9: Payment -->
   <div id="view-payment" class="card hidden">
     <h2>Payment &amp; Final Confirmation</h2>
-    <p id="payment-summary">Slot reserved! Complete payment to finish booking.</p>
+    <p id="payment-summary">Slot reserved! Complete payment (BDT 800) to finish booking.</p>
+    <div class="pay-methods">
+      <div class="pay-card">bKash</div>
+      <div class="pay-card">Nagad</div>
+    </div>
+    <button type="button" class="btn-orange" onclick="alert('Demo payment gateway reached!')">Pay Now (BDT 800)</button>
   </div>
 
   <!-- Popups: Advisory (underneath) & Important Notice (on top) -->
   <div id="modal-advisory" class="modal-backdrop">
     <div class="modal-card">
       <button class="modal-close" aria-label="Close" onclick="closePopup('advisory')">×</button>
-      <h3>ADVISORY - REVISION OF VISA CATEGORY-WISE LIST OF REQUIRED DOCUMENTS</h3>
-      <p>Applicants are advised to review the revised document checklist.</p>
+      <div class="advisory-box">
+        <div class="advisory-head">
+          <span class="advisory-badge">NEW</span>
+          <p class="advisory-title">ADVISORY - REVISION OF VISA CATEGORY-WISE LIST OF REQUIRED DOCUMENTS</p>
+        </div>
+        <div class="advisory-body">
+          <ul>
+            <li>This is for the information of all concerned that the list of documents required for submission of Indian visa applications has been revised.</li>
+            <li>All applicants are advised to carefully review the revised document checklist applicable to their respective visa category before visiting the Indian Visa Application Centre (IVAC).</li>
+            <li>Applicants are required to submit all documents prescribed under the revised checklist to avoid any inconvenience or delay.</li>
+          </ul>
+          <p class="advisory-thanks">We thank you for your attention and cooperation</p>
+          <button type="button" class="btn-orange">Download Visa Category-Wise Required Documents</button>
+        </div>
+      </div>
     </div>
   </div>
   <div id="modal-notice" class="modal-backdrop">

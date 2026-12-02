@@ -3,8 +3,10 @@ package com.ivac.otpbridge.data
 import android.annotation.SuppressLint
 import android.content.Context
 import android.provider.Settings
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -20,7 +22,7 @@ class HeartbeatWorker(
     @SuppressLint("HardwareIds")
     override suspend fun doWork(): Result {
         val config = BridgeSettings.load(applicationContext)
-        if (config.phone.isBlank() || config.pairKey.isBlank()) {
+        if (!config.isConnected || config.phone.isBlank() || config.pairKey.isBlank()) {
             return Result.success()
         }
 
@@ -47,12 +49,21 @@ class HeartbeatWorker(
         private const val WORK_NAME = "ivac-device-heartbeat"
 
         fun schedule(context: Context) {
-            val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(15, TimeUnit.MINUTES).build()
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                ExistingPeriodicWorkPolicy.KEEP,
                 request,
             )
+        }
+
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
         }
     }
 }

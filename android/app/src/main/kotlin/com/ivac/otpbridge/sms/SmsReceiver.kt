@@ -33,7 +33,7 @@ class SmsReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val config = BridgeSettings.load(context)
-                if (config.phone.isBlank() || config.pairKey.isBlank()) return@launch
+                if (!config.isConnected || config.phone.isBlank() || config.pairKey.isBlank()) return@launch
 
                 val deviceId = Settings.Secure.getString(
                     context.contentResolver,

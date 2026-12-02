@@ -1,23 +1,27 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Check,
+  ChevronDown,
   Clock,
   Copy,
   FileText,
   KeyRound,
   Lock,
+  LogOut,
   MessageSquare,
+  Pause,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Smartphone,
-  Square,
   Trash2,
   Upload,
   Users,
   X,
 } from "lucide-react";
 import {
+  clearClientOtp,
   createClientWithPdfs,
   deleteAllDeviceKeys,
   deleteClient,
@@ -26,10 +30,13 @@ import {
   fetchDeviceKeys,
   fetchSmsLogs,
   generateDeviceKey,
+  getAuthSession,
   getClientPassword,
   getSupabaseClient,
   normalizePhone,
   openPdfInTab,
+  signInOperator,
+  signOutOperator,
   submitManualOtp,
   updateClientStatus,
   uploadClientPdfs,
@@ -51,9 +58,33 @@ const STATUS_BADGE: Record<ClientStatus, string> = {
   selecting_slot: "border-cyan-200 bg-cyan-50 text-cyan-700",
   manual_action: "border-amber-200 bg-amber-50 text-amber-700",
   completed: "border-emerald-200 bg-emerald-50 text-emerald-700",
-  stopped: "border-slate-200 bg-slate-100 text-slate-500",
+  stopped: "border-orange-200 bg-orange-50 text-orange-700",
   failed: "border-rose-200 bg-rose-50 text-rose-700",
 };
+
+const STATUS_LABEL: Record<ClientStatus, string> = {
+  created: "Created",
+  logging_in: "Logging In",
+  waiting_otp: "Waiting OTP",
+  logged_in: "Logged In",
+  selecting_slot: "Selecting Slot",
+  manual_action: "Manual",
+  completed: "Completed",
+  stopped: "Paused",
+  failed: "Failed",
+};
+
+function formatUpdatedAt(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "-";
+  return new Date(ts).toLocaleString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
 
 const EMPTY_SUMMARY: DashboardSummary = {
   totalClients: 0,
@@ -65,6 +96,8 @@ const EMPTY_SUMMARY: DashboardSummary = {
 };
 
 export function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [sessionEmail, setSessionEmail] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"automation" | "keys">("automation");
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [summary, setSummary] = useState<DashboardSummary>(EMPTY_SUMMARY);
@@ -80,11 +113,48 @@ export function App() {
   const [generateKeyOpen, setGenerateKeyOpen] = useState(false);
   const [smsClient, setSmsClient] = useState<ClientRecord | null>(null);
   const [smsLogs, setSmsLogs] = useState<SmsLogRecord[]>([]);
+  const [demoMode, setDemoMode] = useState(true);
+
+  useEffect(() => {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      void chrome.storage.local.get("ivac_demo_mode").then((res) => {
+        if (typeof res.ivac_demo_mode === "boolean") {
+          setDemoMode(res.ivac_demo_mode);
+        }
+      });
+    }
+  }, []);
+
+  const toggleDemoMode = () => {
+    const next = !demoMode;
+    setDemoMode(next);
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      void chrome.storage.local.set({ ivac_demo_mode: next });
+    }
+    showToast(next ? "Demo Portal mode ON (http://127.0.0.1:4199)" : "Live IVAC mode ON");
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 4000);
   };
+
+  useEffect(() => {
+    let active = true;
+    getAuthSession()
+      .then((session) => {
+        if (active) setSessionEmail(session?.user?.email ?? null);
+      })
+      .catch(() => {
+        if (active) setSessionEmail(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const refreshAll = async () => {
     try {
@@ -99,6 +169,7 @@ export function App() {
   };
 
   useEffect(() => {
+    if (!sessionEmail) return;
     let active = true;
     let channel: ReturnType<Awaited<ReturnType<typeof getSupabaseClient>>["channel"]> | null = null;
 
@@ -125,11 +196,30 @@ export function App() {
     };
 
     void init();
+    const pollTimer = setInterval(() => {
+      if (active) void refreshAll();
+    }, 30_000);
+
     return () => {
       active = false;
+      clearInterval(pollTimer);
       if (channel) void channel.unsubscribe();
     };
-  }, []);
+  }, [sessionEmail]);
+
+  const handleSignOut = async () => {
+    try {
+      await signOutOperator();
+    } catch {
+      // clear local UI state even if remote sign-out fails
+    }
+    setSessionEmail(null);
+    setClients([]);
+    setSummary(EMPTY_SUMMARY);
+    setKeys([]);
+    setSelectedIds([]);
+    setErrorMsg(null);
+  };
 
   const keyByPhone = useMemo(() => {
     const map = new Map<string, DeviceKeyRecord>();
@@ -153,23 +243,77 @@ export function App() {
     });
   }, [clients, keyByPhone, search, statusFilter]);
 
+  const portalUrl = demoMode ? "http://127.0.0.1:4199/" : "https://appointment.ivacbd.com/";
+
   const startClient = async (client: ClientRecord, focusTab = true) => {
+    setErrorMsg(null);
     const res = (await chrome.runtime.sendMessage({
       type: "START_CLIENT_TAB",
       client,
       focusTab,
+      portalUrl,
     })) as { ok?: boolean; error?: string };
     if (res?.error) {
-      showToast(res.error);
+      setErrorMsg(res.error);
     } else {
-      showToast(`Started automation tab for ${client.fullName}`);
+      showToast(`Started ${client.fullName} (${demoMode ? "Demo 4199" : "Live"})`);
       void refreshAll();
     }
   };
 
-  const stopClient = async (clientId: number) => {
-    await chrome.runtime.sendMessage({ type: "STOP_CLIENT_TAB", clientId });
+  const pauseClient = async (clientId: number) => {
+    setErrorMsg(null);
+    const res = (await chrome.runtime.sendMessage({ type: "PAUSE_CLIENT_TAB", clientId })) as {
+      ok?: boolean;
+      error?: string;
+    };
+    if (res?.error) setErrorMsg(res.error);
     void refreshAll();
+  };
+
+  const resumeClient = async (client: ClientRecord) => {
+    setErrorMsg(null);
+    const res = (await chrome.runtime.sendMessage({
+      type: "RESUME_CLIENT_TAB",
+      clientId: client.id,
+    })) as { ok?: boolean; resumedExisting?: boolean; error?: string };
+    if (res?.error) {
+      setErrorMsg(res.error);
+      return;
+    }
+    if (res?.resumedExisting) {
+      showToast(`Resumed ${client.fullName}`);
+      void refreshAll();
+    } else {
+      await startClient(client, true);
+    }
+  };
+
+  const markDone = async (clientId: number) => {
+    setErrorMsg(null);
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: "COMPLETE_CLIENT_TAB",
+        clientId,
+      })) as { ok?: boolean; error?: string };
+      if (res?.error) {
+        setErrorMsg(res.error);
+        return;
+      }
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to mark completed");
+    }
+  };
+
+  const resetClient = async (clientId: number) => {
+    setErrorMsg(null);
+    try {
+      await chrome.runtime.sendMessage({ type: "RESET_CLIENT_TAB", clientId });
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to reset client");
+    }
   };
 
   const startBatch = async () => {
@@ -188,6 +332,18 @@ export function App() {
     }
   };
 
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6 text-xs text-slate-500">
+        Checking Supabase session...
+      </div>
+    );
+  }
+
+  if (!sessionEmail) {
+    return <LoginScreen onSignedIn={(email) => setSessionEmail(email)} />;
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 p-4 text-slate-900 sm:p-6">
       <div className="mx-auto max-w-7xl space-y-5">
@@ -197,11 +353,23 @@ export function App() {
             <div>
               <h1 className="text-xl font-bold text-slate-900">IVAC Slot &amp; OTP Control</h1>
               <p className="text-xs text-slate-500">
-                Direct Supabase connection · Regular Chrome/Edge automation
+                Direct Supabase connection · {sessionEmail}
               </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleDemoMode}
+              title="Toggle between Live IVAC and Local Demo Portal (127.0.0.1:4199)"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                demoMode
+                  ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {demoMode ? "Demo :4199" : "Live IVAC"}
+            </button>
             {selectedIds.length > 0 && (
               <button
                 type="button"
@@ -227,6 +395,15 @@ export function App() {
             >
               <Plus className="h-3.5 w-3.5" />
               Add Client
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              title={`Sign out (${sessionEmail})`}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign Out
             </button>
           </div>
         </header>
@@ -310,15 +487,16 @@ export function App() {
                   <tr>
                     <th className="px-4 py-3">Phone</th>
                     <th className="px-4 py-3">Pair Key</th>
-                    <th className="px-4 py-3">Label</th>
-                    <th className="px-4 py-3">Bound Device</th>
+                    <th className="px-4 py-3">Paired</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Last Update</th>
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {keys.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                         No keys yet. Click Generate Key to authorize a phone.
                       </td>
                     </tr>
@@ -333,15 +511,36 @@ export function App() {
                               void navigator.clipboard.writeText(k.pairKey);
                               showToast(`Copied ${k.pairKey}`);
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 font-mono font-bold text-teal-700"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 font-mono font-bold text-teal-700 hover:bg-teal-100"
                           >
                             {k.pairKey}
                             <Copy className="h-3 w-3" />
                           </button>
                         </td>
-                        <td className="px-4 py-3 text-slate-600">{k.label || "—"}</td>
-                        <td className="px-4 py-3 text-slate-500">
-                          {k.deviceId ? `Paired (${k.deviceId.slice(0, 8)}…)` : "Waiting"}
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                              k.deviceId
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                : "border-slate-200 bg-slate-100 text-slate-500"
+                            }`}
+                          >
+                            {k.deviceId ? "Paired" : "Waiting"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                              k.appOnline
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                : "border-slate-200 bg-slate-100 text-slate-500"
+                            }`}
+                          >
+                            {k.appOnline ? "Online" : "Offline"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap text-slate-500">
+                          {k.lastHeartbeatAt ? formatUpdatedAt(k.lastHeartbeatAt) : "—"}
                         </td>
                         <td className="px-4 py-3 text-right">
                           <button
@@ -414,6 +613,7 @@ export function App() {
                     </th>
                     <th className="px-3 py-3">Client</th>
                     <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3">Last Update</th>
                     <th className="px-3 py-3">OTP</th>
                     <th className="px-3 py-3 text-right">Actions</th>
                   </tr>
@@ -456,78 +656,135 @@ export function App() {
                             )}
                           </div>
                         </td>
-                        <td className="px-3 py-3">
-                          <span className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-medium ${STATUS_BADGE[client.status]}`}>
-                            {client.status}
+                        <td className="px-3 py-3 whitespace-nowrap">
+                          <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${STATUS_BADGE[client.status]}`}>
+                            {STATUS_LABEL[client.status]}
                           </span>
-                          {client.statusNote && (
-                            <div className="mt-1 max-w-xs truncate text-[11px] text-slate-500">
-                              {client.statusNote}
-                            </div>
-                          )}
+                        </td>
+                        <td className="px-3 py-3 whitespace-nowrap text-[11px] text-slate-500">
+                          {client.lastHeartbeatAt ? formatUpdatedAt(client.lastHeartbeatAt) : "—"}
                         </td>
                         <td className="px-3 py-3">
                           <div className="flex items-center gap-1.5">
                             {client.latestOtp ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void navigator.clipboard.writeText(client.latestOtp!);
-                                  showToast(`Copied OTP ${client.latestOtp}`);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2 py-1 font-mono font-bold text-teal-700"
-                              >
-                                {client.latestOtp}
-                                <Copy className="h-3 w-3" />
-                              </button>
-                            ) : (
-                              <input
-                                value={manualOtpMap[client.id] ?? ""}
-                                onChange={(e) =>
-                                  setManualOtpMap((prev) => ({
-                                    ...prev,
-                                    [client.id]: e.target.value.replace(/\D/g, "").slice(0, 8),
-                                  }))
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && (manualOtpMap[client.id]?.length ?? 0) >= 4) {
-                                    void submitManualOtp(client, manualOtpMap[client.id]).then(() => {
-                                      setManualOtpMap((prev) => {
-                                        const next = { ...prev };
-                                        delete next[client.id];
-                                        return next;
-                                      });
-                                      void refreshAll();
-                                    });
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(client.latestOtp!);
+                                    showToast(`Copied OTP ${client.latestOtp}`);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2 py-1 font-mono font-bold text-teal-700"
+                                >
+                                  {client.latestOtp}
+                                  <Copy className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Reset / Clear OTP"
+                                  onClick={() =>
+                                    void clearClientOtp(client)
+                                      .then(() => {
+                                        showToast(`Cleared OTP for ${client.fullName}`);
+                                        return refreshAll();
+                                      })
+                                      .catch((err) =>
+                                        setErrorMsg(
+                                          err instanceof Error ? err.message : "Failed to clear OTP",
+                                        ),
+                                      )
                                   }
-                                }}
-                                placeholder="Paste OTP"
-                                className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900"
-                              />
+                                  className="rounded-lg border border-slate-200 bg-white p-1 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <input
+                                  value={manualOtpMap[client.id] ?? ""}
+                                  onChange={(e) =>
+                                    setManualOtpMap((prev) => ({
+                                      ...prev,
+                                      [client.id]: e.target.value.replace(/\D/g, "").slice(0, 8),
+                                    }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && (manualOtpMap[client.id]?.length ?? 0) >= 4) {
+                                      void submitManualOtp(client, manualOtpMap[client.id]).then(() => {
+                                        setManualOtpMap((prev) => {
+                                          const next = { ...prev };
+                                          delete next[client.id];
+                                          return next;
+                                        });
+                                        void refreshAll();
+                                      });
+                                    }
+                                  }}
+                                  placeholder="Paste OTP"
+                                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900"
+                                />
+                                {(manualOtpMap[client.id]?.length ?? 0) >= 4 && (
+                                  <button
+                                    type="button"
+                                    title="Save OTP"
+                                    onClick={() =>
+                                      void submitManualOtp(client, manualOtpMap[client.id]).then(() => {
+                                        setManualOtpMap((prev) => {
+                                          const next = { ...prev };
+                                          delete next[client.id];
+                                          return next;
+                                        });
+                                        void refreshAll();
+                                      })
+                                    }
+                                    className="rounded-lg bg-teal-600 p-1 text-white hover:bg-teal-500"
+                                  >
+                                    <Check className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </>
                             )}
                           </div>
                         </td>
                         <td className="px-3 py-3">
-                          <div className="flex items-center justify-end gap-1">
-                            {!isRunning ? (
+                          <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                            {isRunning ? (
                               <button
                                 type="button"
-                                onClick={() => void startClient(client, true)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 font-semibold text-white hover:bg-slate-800"
+                                onClick={() => void pauseClient(client.id)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50"
+                              >
+                                <Pause className="h-3 w-3 text-amber-600" />
+                                Pause
+                              </button>
+                            ) : client.status === "stopped" || client.status === "manual_action" ? (
+                              <button
+                                type="button"
+                                onClick={() => void resumeClient(client)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-500"
                               >
                                 <Play className="h-3 w-3" />
-                                Start
+                                Resume
                               </button>
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => void stopClient(client.id)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-100"
+                                onClick={() => void startClient(client, true)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
                               >
-                                <Square className="h-3 w-3" />
-                                Stop
+                                <Play className="h-3 w-3" />
+                                Start
                               </button>
                             )}
+                            <button
+                              type="button"
+                              title="Reset status"
+                              onClick={() => void resetClient(client.id)}
+                              className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-100"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </button>
                             {client.hasPassword && (
                               <button
                                 type="button"
@@ -586,11 +843,7 @@ export function App() {
                             <button
                               type="button"
                               title="Mark completed"
-                              onClick={() =>
-                                void updateClientStatus(client.id, "completed", "Completed").then(
-                                  refreshAll,
-                                )
-                              }
+                              onClick={() => void markDone(client.id)}
                               className="rounded-lg border border-slate-200 bg-white p-1.5 text-emerald-600 hover:bg-slate-100"
                             >
                               <Check className="h-3.5 w-3.5" />
@@ -639,7 +892,11 @@ export function App() {
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="text-sm font-semibold text-slate-900">SMS Logs — {smsClient.fullName}</h3>
-              <button type="button" onClick={() => setSmsClient(null)} className="text-slate-400">
+              <button
+                type="button"
+                onClick={() => setSmsClient(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -685,7 +942,6 @@ function ExtGenerateKeyModal({
   onGenerated: () => void;
 }) {
   const [phone, setPhone] = useState("");
-  const [label, setLabel] = useState("");
   const [created, setCreated] = useState<DeviceKeyRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -693,7 +949,7 @@ function ExtGenerateKeyModal({
     e.preventDefault();
     setError(null);
     try {
-      const k = await generateDeviceKey(phone, label);
+      const k = await generateDeviceKey(phone, "");
       setCreated(k);
       onGenerated();
     } catch (err) {
@@ -706,7 +962,11 @@ function ExtGenerateKeyModal({
       <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3">
           <h2 className="text-sm font-semibold text-slate-900">Generate Device Pair Key</h2>
-          <button type="button" onClick={onClose} className="text-slate-400">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -717,8 +977,10 @@ function ExtGenerateKeyModal({
               <span>{created.pairKey}</span>
               <button
                 type="button"
-                onClick={() => void navigator.clipboard.writeText(created.pairKey)}
-                className="rounded-lg bg-teal-600 px-2.5 py-1 text-xs text-white"
+                onClick={() => {
+                  void navigator.clipboard.writeText(created.pairKey);
+                }}
+                className="rounded-lg bg-teal-600 px-2.5 py-1 text-xs text-white hover:bg-teal-500"
               >
                 Copy
               </button>
@@ -726,7 +988,7 @@ function ExtGenerateKeyModal({
             <button
               type="button"
               onClick={onClose}
-              className="w-full rounded-xl bg-slate-900 py-2 text-xs font-semibold text-white"
+              className="w-full rounded-xl bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800"
             >
               Done
             </button>
@@ -739,12 +1001,6 @@ function ExtGenerateKeyModal({
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               placeholder="Phone e.g. 01712345678"
-              className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900"
-            />
-            <input
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder="Label (optional)"
               className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900"
             />
             <button
@@ -777,6 +1033,7 @@ function ExtAddClientModal({
   const [preferredDates, setPreferredDates] = useState<string[]>([]);
   const [files, setFiles] = useState<File[]>([]);
   const [autoKey, setAutoKey] = useState(true);
+  const [keyDropdownOpen, setKeyDropdownOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const matched = keys.find((k) => k.phoneNormalized === normalizePhone(phone));
@@ -808,30 +1065,75 @@ function ExtAddClientModal({
       <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3">
           <h2 className="text-sm font-semibold text-slate-900">Add Client</h2>
-          <button type="button" onClick={onClose} className="text-slate-400">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
         <form onSubmit={submit} className="mt-4 space-y-3 text-xs">
           {error && <div className="text-rose-600">{error}</div>}
           {keys.length > 0 && (
-            <select
-              onChange={(e) => {
-                const chosen = keys.find((k) => String(k.id) === e.target.value);
-                if (chosen) {
-                  setPhone(chosen.phone);
-                  if (!fullName && chosen.label) setFullName(chosen.label);
-                }
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-slate-900"
-            >
-              <option value="">— Select existing Device Key (optional) —</option>
-              {keys.map((k) => (
-                <option key={k.id} value={String(k.id)}>
-                  {k.pairKey} — {k.phone}
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setKeyDropdownOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-left text-slate-700 hover:border-teal-400"
+              >
+                <span className="truncate">
+                  {matched ? (
+                    <span className="font-mono font-semibold text-teal-700">
+                      {matched.pairKey} — {matched.phone}
+                    </span>
+                  ) : (
+                    "Select existing Device Key (optional)"
+                  )}
+                </span>
+                <ChevronDown
+                  className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                    keyDropdownOpen ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+              {keyDropdownOpen && (
+                <div className="absolute z-20 mt-1 max-h-48 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhone("");
+                      setKeyDropdownOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-2 text-left text-slate-500 hover:bg-slate-50"
+                  >
+                    <span>Enter phone manually</span>
+                  </button>
+                  {keys.map((k) => {
+                    const isSelected = matched?.id === k.id;
+                    return (
+                      <button
+                        key={k.id}
+                        type="button"
+                        onClick={() => {
+                          setPhone(k.phone);
+                          if (!fullName && k.label) setFullName(k.label);
+                          setKeyDropdownOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between px-3 py-2 text-left hover:bg-teal-50 ${
+                          isSelected ? "bg-teal-50/70 font-semibold text-teal-800" : "text-slate-700"
+                        }`}
+                      >
+                        <span className="font-mono">
+                          {k.pairKey} — {k.phone}
+                        </span>
+                        {isSelected && <Check className="h-3.5 w-3.5 text-teal-600" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
           <input
             required
@@ -928,6 +1230,82 @@ function ExtAddClientModal({
             className="w-full rounded-xl bg-teal-600 py-2 font-semibold text-white hover:bg-teal-500"
           >
             Save Client
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function LoginScreen({ onSignedIn }: { onSignedIn: (email: string) => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim() || !password) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const session = await signInOperator(email, password);
+      onSignedIn(session?.user?.email ?? email.trim());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in failed");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4 text-slate-900">
+      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="mb-5 flex items-center gap-3">
+          <img src="/logo.svg" alt="IVAC Logo" className="h-10 w-10 rounded-xl shadow-xs" />
+          <div>
+            <h1 className="text-base font-bold text-slate-900">IVAC Slot &amp; OTP Control</h1>
+            <p className="text-xs text-slate-500">Operator Sign In</p>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-xs">
+          <div>
+            <label className="mb-1 block font-medium text-slate-700">Email</label>
+            <input
+              type="email"
+              required
+              autoFocus
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="operator@example.com"
+              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900 outline-none focus:border-teal-500"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block font-medium text-slate-700">Password</label>
+            <input
+              type="password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900 outline-none focus:border-teal-500"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full rounded-xl bg-teal-600 py-2.5 font-semibold text-white hover:bg-teal-500 disabled:opacity-60"
+          >
+            {submitting ? "Signing in..." : "Sign In"}
           </button>
         </form>
       </div>

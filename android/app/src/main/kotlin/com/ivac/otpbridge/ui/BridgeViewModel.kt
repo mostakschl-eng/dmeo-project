@@ -39,11 +39,75 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val saved = BridgeSettings.load(application)
+        val hasSavedConnection =
+            saved.isConnected && saved.phone.isNotBlank() && saved.pairKey.isNotBlank()
         _uiState.update {
             it.copy(
                 phone = saved.phone,
                 pairKey = saved.pairKey,
+                connectionState = if (hasSavedConnection) {
+                    ConnectionState.CONNECTED
+                } else {
+                    ConnectionState.IDLE
+                },
+                statusMessage = if (hasSavedConnection) "" else it.statusMessage,
             )
+        }
+        if (hasSavedConnection) {
+            HeartbeatWorker.schedule(application)
+            verifySavedConnection(application, saved.phone, saved.pairKey)
+        }
+    }
+
+    @SuppressLint("HardwareIds")
+    private fun verifySavedConnection(app: Application, phone: String, pairKey: String) {
+        val deviceId = Settings.Secure.getString(
+            app.contentResolver,
+            Settings.Secure.ANDROID_ID,
+        ).orEmpty()
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { BridgeClient.connect(phone, pairKey, deviceId) }
+            }
+            result.onSuccess { response ->
+                if (!response.ok) {
+                    BridgeSettings.setConnected(app, false)
+                    HeartbeatWorker.cancel(app)
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.ERROR,
+                            statusMessage = response.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @SuppressLint("HardwareIds")
+    fun disconnect() {
+        val app = getApplication<Application>()
+        val phone = _uiState.value.phone.trim()
+        val pairKey = _uiState.value.pairKey.trim().uppercase()
+        val deviceId = Settings.Secure.getString(
+            app.contentResolver,
+            Settings.Secure.ANDROID_ID,
+        ).orEmpty()
+
+        BridgeSettings.setConnected(app, false)
+        HeartbeatWorker.cancel(app)
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.IDLE,
+                statusMessage = "",
+            )
+        }
+
+        if (phone.length >= 6 && pairKey.length >= 4) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { BridgeClient.disconnect(phone, pairKey, deviceId) }
+            }
         }
     }
 
@@ -80,8 +144,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val app = getApplication<Application>()
-        BridgeSettings.save(app, phone = phone, pairKey = pairKey)
-        HeartbeatWorker.schedule(app)
+        BridgeSettings.save(app, phone = phone, pairKey = pairKey, isConnected = false)
         onNeedSmsPermission()
 
         val deviceId = Settings.Secure.getString(
@@ -107,11 +170,18 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
             result.fold(
                 onSuccess = { response ->
+                    if (response.ok) {
+                        BridgeSettings.setConnected(app, true)
+                        HeartbeatWorker.schedule(app)
+                    } else {
+                        BridgeSettings.setConnected(app, false)
+                        HeartbeatWorker.cancel(app)
+                    }
                     _uiState.update {
                         if (response.ok) {
                             it.copy(
                                 connectionState = ConnectionState.CONNECTED,
-                                statusMessage = "Connected! 15-minute heartbeat & OTP bridge active.",
+                                statusMessage = "",
                             )
                         } else {
                             it.copy(
@@ -122,6 +192,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 },
                 onFailure = { err ->
+                    BridgeSettings.setConnected(app, false)
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.ERROR,

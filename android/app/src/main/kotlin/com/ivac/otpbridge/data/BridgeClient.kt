@@ -43,6 +43,20 @@ object BridgeClient {
         return postRpc("device_connect", payload)
     }
 
+    fun disconnect(
+        phone: String,
+        pairKey: String,
+        deviceId: String,
+    ): ApiResult {
+        val payload = JSONObject()
+            .put("p_phone", phone)
+            .put("p_pair_key", pairKey.trim().uppercase())
+            .put("p_device_id", deviceId)
+            .toString()
+
+        return postRpc("device_disconnect", payload)
+    }
+
     fun sendOtp(
         phone: String,
         pairKey: String,

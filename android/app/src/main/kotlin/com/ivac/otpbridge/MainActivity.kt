@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
                     onSaveAndConnect = {
                         viewModel.saveAndConnect(onNeedSmsPermission = ::ensureSmsPermissions)
                     },
+                    onDisconnect = viewModel::disconnect,
                     onRequestSmsPermission = ::ensureSmsPermissions,
                 )
             }

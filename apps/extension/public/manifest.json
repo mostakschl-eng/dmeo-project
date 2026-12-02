@@ -11,6 +11,8 @@
   "permissions": ["storage", "tabs", "sidePanel"],
   "host_permissions": [
     "https://appointment.ivacbd.com/*",
+    "http://127.0.0.1:4199/*",
+    "http://localhost:4199/*",
     "https://*.supabase.co/*"
   ],
   "action": {
@@ -30,7 +32,11 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://appointment.ivacbd.com/*"],
+      "matches": [
+        "https://appointment.ivacbd.com/*",
+        "http://127.0.0.1:4199/*",
+        "http://localhost:4199/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }

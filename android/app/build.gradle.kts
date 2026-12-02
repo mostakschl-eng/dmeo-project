@@ -26,11 +26,6 @@ android {
 
         buildConfigField(
             "String",
-            "DEVICE_TOKEN",
-            "\"8da7b21834a22b437cd1217cf28df6ecf2e7d2b352052a9f\""
-        )
-        buildConfigField(
-            "String",
             "SUPABASE_URL",
             "\"https://rcfcbmalgwxvxnqryikh.supabase.co\""
         )

@@ -61,6 +61,8 @@ export interface DeviceKeyRecord {
   label: string;
   deviceId: string | null;
   isActive: boolean;
+  appOnline: boolean;
+  lastHeartbeatAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
