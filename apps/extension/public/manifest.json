@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "IVAC Slot & OTP Control",
+  "version": "1.0.0",
+  "description": "Direct Supabase-connected IVAC dashboard, Device Keys manager, live Android OTP sync, and regular-browser form helper.",
+  "icons": {
+    "16": "icon-16.png",
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  },
+  "permissions": ["storage", "tabs", "sidePanel"],
+  "host_permissions": [
+    "https://appointment.ivacbd.com/*",
+    "https://*.supabase.co/*"
+  ],
+  "action": {
+    "default_title": "Open IVAC Slot & OTP Control",
+    "default_icon": {
+      "16": "icon-16.png",
+      "48": "icon-48.png",
+      "128": "icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "dashboard.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://appointment.ivacbd.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
