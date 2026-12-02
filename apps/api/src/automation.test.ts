@@ -3,14 +3,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
+import { startMockPortal } from "./mock-portal.js";
+
+const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ivac-automation-test-"));
+process.env.IVAC_DATA_DIR = testDataDir;
+process.env.IVAC_USE_MEMORY_DB = "true";
+test.after(() => {
+  fs.rmSync(testDataDir, { recursive: true, force: true });
+});
+
+const {
   closeSharedBrowser,
   deliverOtpToSession,
   pickFirstAvailableDate,
   startClientSession,
   stopClientSession,
-} from "./automation.js";
-import {
+} = await import("./automation.js");
+const {
   addClientPdfs,
   createClient,
   deleteClient,
@@ -21,8 +30,7 @@ import {
   recordHeartbeat,
   recordOtp,
   updateClientStatus,
-} from "./db.js";
-import { startMockPortal } from "./mock-portal.js";
+} = await import("./db.js");
 
 test("pickFirstAvailableDate picks highest-priority available date or auto-picks first available", () => {
   const preferred = ["2026-12-05", "2026-12-06", "2026-12-08"];
@@ -38,12 +46,14 @@ test("normalizePhone matches +880 and 017 formats", () => {
   assert.equal(normalizePhone("01712345678"), "01712345678");
 });
 
-test("full client lifecycle: create -> heartbeat -> waiting_otp -> manual/app OTP -> completed", () => {
+test("full client lifecycle: create -> heartbeat -> waiting_otp -> manual/app OTP -> completed", async () => {
   const testPhone = "01999887766";
-  const created = createClient({
+  const created = await createClient({
     phone: testPhone,
     fullName: "Test Applicant",
     ivacPassword: "test-password-123",
+    slotMode: "auto",
+    preferredDates: [],
     notes: "",
   });
 
@@ -52,34 +62,34 @@ test("full client lifecycle: create -> heartbeat -> waiting_otp -> manual/app OT
     assert.equal(created.appOnline, false);
 
     // 1. Android heartbeat marks device online
-    const online = recordHeartbeat("+8801999887766", "dev-test-1", "1.2.3");
+    const online = await recordHeartbeat("+8801999887766", "dev-test-1", "1.2.3");
     assert.ok(online);
     assert.equal(online.appOnline, true);
     assert.equal(online.deviceId, "dev-test-1");
 
     // 2. Move to waiting_otp
-    const waiting = updateClientStatus(created.id, "waiting_otp", "Waiting for OTP");
+    const waiting = await updateClientStatus(created.id, "waiting_otp", "Waiting for OTP");
     assert.equal(waiting?.status, "waiting_otp");
 
     // 3. Record OTP (from Android app or manual paste)
-    const otpSaved = recordOtp(testPhone, "654321", "IVAC-BD", "Your OTP is 654321");
+    const otpSaved = await recordOtp(testPhone, "654321", "IVAC-BD", "Your OTP is 654321");
     assert.ok(otpSaved);
     assert.equal(otpSaved.client.latestOtp, "654321");
-    const logs = listSmsLogs(created.id);
+    const logs = await listSmsLogs(created.id);
     assert.equal(logs.length, 1);
     assert.equal(logs[0]?.otp, "654321");
 
     // 4. Lookup by phone works
-    const fetched = getClientByPhone(testPhone);
+    const fetched = await getClientByPhone(testPhone);
     assert.equal(fetched?.id, created.id);
 
     // 5. Complete with selected date
-    const done = updateClientStatus(created.id, "completed", "Booked", "2026-12-06");
+    const done = await updateClientStatus(created.id, "completed", "Booked", "2026-12-06");
     assert.equal(done?.status, "completed");
     assert.equal(done?.selectedDate, "2026-12-06");
-    assert.equal(getClientById(created.id)?.selectedDate, "2026-12-06");
+    assert.equal((await getClientById(created.id))?.selectedDate, "2026-12-06");
   } finally {
-    deleteClient(created.id);
+    await deleteClient(created.id);
   }
 });
 
@@ -93,13 +103,15 @@ test("end-to-end Playwright automation completes all steps against demo IVAC por
   const dummyPdfPath = path.join(os.tmpdir(), `ivac-demo-${Date.now()}.pdf`);
   fs.writeFileSync(dummyPdfPath, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n");
 
-  const created = createClient({
+  const created = await createClient({
     phone: "01711223344",
     fullName: "Demo Applicant",
     ivacPassword: "demo-password",
+    slotMode: "auto",
+    preferredDates: [],
     notes: "e2e demo test",
   });
-  addClientPdfs(created.id, [{ originalName: "webfile.pdf", storedPath: dummyPdfPath }]);
+  await addClientPdfs(created.id, [{ originalName: "webfile.pdf", storedPath: dummyPdfPath }]);
 
   try {
     const sessionPromise = startClientSession(created.id);
@@ -108,7 +120,7 @@ test("end-to-end Playwright automation completes all steps against demo IVAC por
     let otpDelivered = false;
     const deadline = Date.now() + 25_000;
     while (Date.now() < deadline) {
-      const current = getClientById(created.id);
+      const current = await getClientById(created.id);
       if (!otpDelivered && current?.status === "waiting_otp") {
         otpDelivered = deliverOtpToSession(created.id, "482910");
       }
@@ -121,7 +133,7 @@ test("end-to-end Playwright automation completes all steps against demo IVAC por
       await new Promise((r) => setTimeout(r, 200));
     }
 
-    const finalClient = getClientById(created.id);
+    const finalClient = await getClientById(created.id);
     assert.equal(
       finalClient?.status,
       "manual_action",
@@ -149,7 +161,7 @@ test("end-to-end Playwright automation completes all steps against demo IVAC por
   } finally {
     await stopClientSession(created.id).catch(() => undefined);
     await closeSharedBrowser().catch(() => undefined);
-    deleteClient(created.id);
+    await deleteClient(created.id);
     fs.rmSync(dummyPdfPath, { force: true });
     await portal.close();
     if (prevUrl === undefined) delete process.env.IVAC_PORTAL_URL;

@@ -2,11 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import Fastify from "fastify";
-import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import {
   ClientStatus,
   CreateClientSchema,
+  CreateDeviceKeySchema,
   DeviceConnectSchema,
   DeviceOtpSchema,
 } from "@ivac/shared";
@@ -14,26 +14,31 @@ import {
   UPLOADS_DIR,
   addClientPdfs,
   createClient,
+  deleteAllDeviceKeys,
   deleteClient,
   deleteClientPdf,
+  deleteDeviceKey,
   getClientById,
   getClientByPhone,
+  getClientPassword,
   getClientPdfById,
   getSummary,
   listClients,
+  listDeviceKeys,
   listSmsLogs,
   normalizePhone,
   recordHeartbeat,
   recordOtp,
   updateClientStatus,
+  upsertDeviceKey,
 } from "./db.js";
 import { broadcastSse, subscribeSse } from "./events.js";
 import {
+  deletePdfFromSupabase,
+  downloadPdfFromSupabase,
   isSupabaseEnabled,
   startSupabaseRealtime,
-  syncClientToSupabase,
-  deleteClientFromSupabase,
-  uploadPdfToSupabase,
+  uploadPdfBufferToSupabase,
 } from "./supabase.js";
 import {
   closeClientSession,
@@ -46,16 +51,35 @@ import {
 } from "./automation.js";
 
 const PORT = Number(process.env.PORT ?? 4173);
-const HOST = process.env.HOST ?? "0.0.0.0";
-const DEVICE_TOKEN =
-  process.env.DEVICE_TOKEN ?? "8da7b21834a22b437cd1217cf28df6ecf2e7d2b352052a9f";
+const HOST = process.env.HOST ?? "127.0.0.1";
+const DEVICE_TOKEN = process.env.DEVICE_TOKEN?.trim();
 
 const app = Fastify({ logger: true });
 
 function verifyDeviceToken(headerValue: string | string[] | undefined): boolean {
-  const token = Array.isArray(headerValue) ? headerValue[0] : headerValue;
-  return token === DEVICE_TOKEN;
+  if (!DEVICE_TOKEN || DEVICE_TOKEN === "change-me-local-device-token" || typeof headerValue !== "string") {
+    return false;
+  }
+  const expected = Buffer.from(DEVICE_TOKEN);
+  const actual = Buffer.from(headerValue);
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
+
+app.addHook("onRequest", async (request, reply) => {
+  const pathname = request.url.split("?", 1)[0];
+  if (pathname === "/device" || pathname.startsWith("/device/")) return;
+
+  const { host, origin, "sec-fetch-site": fetchSite } = request.headers;
+  if (
+    !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.ip) ||
+    !host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host) ||
+    (origin !== undefined && origin !== `http://${host}`) ||
+    fetchSite === "cross-site"
+  ) {
+    return reply.code(403).send({ ok: false, message: "Dashboard requests must come from this PC" });
+  }
+  reply.header("Cache-Control", "no-store");
+});
 
 // ---------------------------------------------------------------------------
 // Android Device Bridge Endpoints
@@ -78,7 +102,7 @@ app.post("/device/connect", async (request, reply) => {
     return reply.code(400).send({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid payload" });
   }
 
-  const client = recordHeartbeat(parsed.data.phone, parsed.data.deviceId, parsed.data.appVersion);
+  const client = await recordHeartbeat(parsed.data.phone, parsed.data.deviceId, parsed.data.appVersion);
   if (!client) {
     return reply.code(404).send({
       ok: false,
@@ -100,7 +124,7 @@ app.post("/device/otp", async (request, reply) => {
     return reply.code(400).send({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid OTP payload" });
   }
 
-  const existing = getClientByPhone(parsed.data.phone);
+  const existing = await getClientByPhone(parsed.data.phone);
   if (!existing) {
     return reply.code(409).send({
       ok: false,
@@ -108,7 +132,7 @@ app.post("/device/otp", async (request, reply) => {
     });
   }
 
-  const saved = recordOtp(
+  const saved = await recordOtp(
     parsed.data.phone,
     parsed.data.otp,
     parsed.data.sender,
@@ -143,159 +167,190 @@ app.get("/api/events", async (_request, reply) => {
 app.get("/api/summary", async () => getSummary());
 
 app.get("/api/clients", async () => ({
-  clients: listClients(),
-  summary: getSummary(),
+  clients: await listClients(),
+  summary: await getSummary(),
 }));
 
-app.post("/api/clients", async (request, reply) => {
-  let bodyFields: Record<string, unknown> = {};
-  const uploadedPdfs: { originalName: string; storedPath: string }[] = [];
+type PendingPdf = { originalName: string; buffer: Buffer };
+type UploadedPdf = { originalName: string; storedPath: string };
 
-  if (request.isMultipart()) {
-    const parts = request.parts();
-    for await (const part of parts) {
-      if (part.type === "file") {
-        const safeName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${path.basename(part.filename || "webfile.pdf")}`;
-        const dest = path.join(UPLOADS_DIR, safeName);
-        const buf = await part.toBuffer();
-        fs.writeFileSync(dest, buf);
-        uploadedPdfs.push({ originalName: part.filename || "webfile.pdf", storedPath: dest });
+async function commitPdfs(phone: string, files: PendingPdf[]): Promise<UploadedPdf[]> {
+  const norm = normalizePhone(phone);
+  const result: UploadedPdf[] = [];
+  for (const file of files) {
+    if (isSupabaseEnabled()) {
+      const storagePath = await uploadPdfBufferToSupabase(norm, file.originalName, file.buffer);
+      result.push({ originalName: file.originalName, storedPath: storagePath });
+    } else {
+      const storedPath = path.join(UPLOADS_DIR, `${crypto.randomUUID()}.pdf`);
+      fs.writeFileSync(storedPath, file.buffer, { flag: "wx" });
+      result.push({ originalName: file.originalName, storedPath });
+    }
+  }
+  return result;
+}
+
+async function removeUncommittedPdfs(files: UploadedPdf[]) {
+  for (const { storedPath } of files) {
+    try {
+      if (isSupabaseEnabled()) {
+        await deletePdfFromSupabase(storedPath);
       } else {
-        bodyFields[part.fieldname] = part.value;
+        fs.rmSync(storedPath, { force: true });
       }
+    } catch (err) {
+      app.log.error({ err }, "Failed to clean up an uncommitted PDF");
     }
-    const rawDates = bodyFields.preferredDates;
-    if (typeof rawDates === "string") {
-      try {
-        bodyFields.preferredDates = JSON.parse(rawDates);
-      } catch {
-        bodyFields.preferredDates = rawDates
-          .split(",")
-          .map((d) => d.trim())
-          .filter(Boolean);
-      }
-    }
-  } else {
-    bodyFields = (request.body as Record<string, unknown>) ?? {};
   }
+}
 
-  const parsed = CreateClientSchema.safeParse(bodyFields);
-  if (!parsed.success) {
-    for (const file of uploadedPdfs) {
-      if (fs.existsSync(file.storedPath)) {
-        fs.unlinkSync(file.storedPath);
-      }
-    }
-    return reply.code(400).send({
-      ok: false,
-      message: parsed.error.issues[0]?.message ?? "Invalid client data",
-    });
+function servePdf(reply: import("fastify").FastifyReply, localPath: string, originalName: string | null) {
+  const name = encodeURIComponent(originalName || "webfile.pdf")
+    .replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  reply.type("application/pdf");
+  reply.header("X-Content-Type-Options", "nosniff");
+  reply.header("Content-Disposition", `inline; filename="webfile.pdf"; filename*=UTF-8''${name}`);
+  return reply.send(fs.createReadStream(localPath));
+}
+
+async function readPdf(part: import("@fastify/multipart").MultipartFile, pending: PendingPdf[]) {
+  const buffer = await part.toBuffer();
+  const originalName = part.filename || "webfile.pdf";
+  if (part.fieldname !== "pdf" || !originalName.toLowerCase().endsWith(".pdf") ||
+    buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
+    throw Object.assign(new Error("Upload a valid PDF file"), { statusCode: 400 });
   }
+  pending.push({ originalName, buffer });
+}
 
-  const client = createClient(parsed.data, uploadedPdfs);
-  void syncClientToSupabase({
-    phone: client.phone,
-    phoneNormalized: normalizePhone(client.phone),
-    fullName: client.fullName,
-    password: parsed.data.ivacPassword,
-    selectedDate: client.selectedDate,
-    status: client.status,
-    statusNote: client.statusNote,
-    deviceId: client.deviceId,
-    appVersion: client.appVersion,
-    lastHeartbeatAt: client.lastHeartbeatAt,
-    latestOtp: client.latestOtp,
-    latestOtpAt: client.latestOtpAt,
-    notes: client.notes,
-  }).then(() =>
-    Promise.all(
-      uploadedPdfs.map((pdf) =>
-        uploadPdfToSupabase(normalizePhone(client.phone), pdf.originalName, pdf.storedPath),
-      ),
-    ),
-  );
-  broadcastSse({ type: "clients_updated" });
-  return reply.code(201).send({ ok: true, client });
+app.post("/api/clients", async (request, reply) => {
+  const pending: PendingPdf[] = [];
+  let uploaded: UploadedPdf[] = [];
+  let saved = false;
+  try {
+    let fields: unknown = request.body ?? {};
+    if (request.isMultipart()) {
+      const multipartFields: Record<string, unknown> = Object.create(null);
+      for await (const part of request.parts()) {
+        if (part.type === "file") await readPdf(part, pending);
+        else multipartFields[part.fieldname] = part.value;
+      }
+      if (typeof multipartFields.preferredDates === "string") {
+        const raw = multipartFields.preferredDates.trim();
+        if (raw.startsWith("[")) {
+          try {
+            multipartFields.preferredDates = JSON.parse(raw);
+          } catch {
+            multipartFields.preferredDates = [];
+          }
+        } else {
+          multipartFields.preferredDates = raw
+            .split(",")
+            .map((d) => d.trim())
+            .filter(Boolean);
+        }
+      }
+      fields = multipartFields;
+    }
+    const parsed = CreateClientSchema.safeParse(fields);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        ok: false,
+        message: parsed.error.issues[0]?.message ?? "Invalid client data",
+      });
+    }
+    uploaded = await commitPdfs(parsed.data.phone, pending);
+    const client = await createClient(parsed.data, uploaded);
+    saved = true;
+    broadcastSse({ type: "clients_updated" });
+    return reply.code(201).send({ ok: true, client });
+  } finally {
+    if (!saved && uploaded.length > 0) await removeUncommittedPdfs(uploaded);
+  }
 });
 
 app.post("/api/clients/:id/pdf", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
-  const uploaded: { originalName: string; storedPath: string }[] = [];
-  if (request.isMultipart()) {
-    for await (const part of request.parts()) {
-      if (part.type === "file") {
-        const safeName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${path.basename(part.filename || "webfile.pdf")}`;
-        const dest = path.join(UPLOADS_DIR, safeName);
-        fs.writeFileSync(dest, await part.toBuffer());
-        uploaded.push({ originalName: part.filename || "webfile.pdf", storedPath: dest });
+  const pending: PendingPdf[] = [];
+  let uploaded: UploadedPdf[] = [];
+  let saved = false;
+  try {
+    if (request.isMultipart()) {
+      for await (const part of request.parts()) {
+        if (part.type === "file") await readPdf(part, pending);
       }
     }
+    if (pending.length === 0) {
+      return reply.code(400).send({ ok: false, message: "No PDF file provided" });
+    }
+    uploaded = await commitPdfs(existing.phone, pending);
+    const updated = await addClientPdfs(id, uploaded);
+    if (!updated) return reply.code(404).send({ ok: false, message: "Client not found" });
+    saved = true;
+    broadcastSse({ type: "clients_updated" });
+    return { ok: true, client: updated };
+  } finally {
+    if (!saved && uploaded.length > 0) await removeUncommittedPdfs(uploaded);
   }
-
-  if (uploaded.length === 0) {
-    return reply.code(400).send({ ok: false, message: "No PDF file provided" });
-  }
-
-  const updated = addClientPdfs(id, uploaded);
-  if (updated) {
-    void Promise.all(
-      uploaded.map((pdf) =>
-        uploadPdfToSupabase(normalizePhone(updated.phone), pdf.originalName, pdf.storedPath),
-      ),
-    );
-  }
-  broadcastSse({ type: "clients_updated" });
-  return { ok: true, client: updated };
 });
 
 app.get("/api/clients/:id/pdfs/:pdfId", async (request, reply) => {
   const params = request.params as { id: string; pdfId: string };
-  const pdf = getClientPdfById(Number(params.id), Number(params.pdfId));
-  if (!pdf?.storedPath || !fs.existsSync(pdf.storedPath)) {
+  const pdf = await getClientPdfById(Number(params.id), Number(params.pdfId));
+  if (!pdf?.storedPath) {
+    return reply.code(404).send({ ok: false, message: "PDF not found" });
+  }
+  const localPath = await downloadPdfFromSupabase(pdf.storedPath, UPLOADS_DIR);
+  if (!localPath || !fs.existsSync(localPath)) {
     return reply.code(404).send({ ok: false, message: "PDF not found" });
   }
 
-  reply.header("Content-Type", "application/pdf");
-  reply.header("Content-Disposition", `inline; filename="${pdf.originalName || "webfile.pdf"}"`);
-  return fs.createReadStream(pdf.storedPath);
+  return servePdf(reply, localPath, pdf.originalName);
 });
 
 app.delete("/api/clients/:id/pdfs/:pdfId", async (request, reply) => {
   const params = request.params as { id: string; pdfId: string };
-  const updated = deleteClientPdf(Number(params.id), Number(params.pdfId));
-  if (!updated) return reply.code(404).send({ ok: false, message: "PDF not found" });
+  const deleted = await deleteClientPdf(Number(params.id), Number(params.pdfId));
+  if (!deleted) return reply.code(404).send({ ok: false, message: "PDF not found" });
+  const updated = await getClientById(Number(params.id));
   broadcastSse({ type: "clients_updated" });
   return { ok: true, client: updated };
 });
 
 app.get("/api/clients/:id/pdf", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
-  if (!existing?.pdfStoredPath || !fs.existsSync(existing.pdfStoredPath)) {
+  const existing = await getClientById(id);
+  if (!existing?.pdfStoredPath) {
+    return reply.code(404).send({ ok: false, message: "PDF not found" });
+  }
+  const localPath = await downloadPdfFromSupabase(existing.pdfStoredPath, UPLOADS_DIR);
+  if (!localPath || !fs.existsSync(localPath)) {
     return reply.code(404).send({ ok: false, message: "PDF not found" });
   }
 
-  reply.header("Content-Type", "application/pdf");
-  reply.header(
-    "Content-Disposition",
-    `inline; filename="${existing.pdfOriginalName || "webfile.pdf"}"`,
-  );
-  return fs.createReadStream(existing.pdfStoredPath);
+  return servePdf(reply, localPath, existing.pdfOriginalName);
 });
 
 app.get("/api/clients/:id/sms", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
-  return { logs: listSmsLogs(id) };
+  return { logs: await listSmsLogs(id) };
+});
+
+app.get("/api/clients/:id/password", async (request, reply) => {
+  const id = Number((request.params as { id: string }).id);
+  const password = await getClientPassword(id);
+  if (password === null) return reply.code(404).send({ ok: false, message: "Client not found" });
+  return { ok: true, password };
 });
 
 app.post("/api/clients/:id/start", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   void startClientSession(id);
@@ -304,7 +359,7 @@ app.post("/api/clients/:id/start", async (request, reply) => {
 
 app.post("/api/clients/:id/continue", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   void continueClientSession(id);
@@ -313,7 +368,7 @@ app.post("/api/clients/:id/continue", async (request, reply) => {
 
 app.post("/api/clients/:id/pause", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   void pauseClientSession(id);
@@ -322,7 +377,7 @@ app.post("/api/clients/:id/pause", async (request, reply) => {
 
 app.post("/api/clients/:id/stop", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   await stopClientSession(id);
@@ -331,7 +386,7 @@ app.post("/api/clients/:id/stop", async (request, reply) => {
 
 app.post("/api/clients/:id/restart", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   void restartClientSession(id);
@@ -340,7 +395,7 @@ app.post("/api/clients/:id/restart", async (request, reply) => {
 
 app.post("/api/clients/:id/request-otp", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const updated = updateClientStatus(id, "waiting_otp", "Waiting for OTP SMS from Android app");
+  const updated = await updateClientStatus(id, "waiting_otp", "Waiting for OTP SMS from Android app");
   if (!updated) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   broadcastSse({ type: "clients_updated" });
@@ -349,7 +404,7 @@ app.post("/api/clients/:id/request-otp", async (request, reply) => {
 
 app.post("/api/clients/:id/otp", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
+  const existing = await getClientById(id);
   if (!existing) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   const body = (request.body as { otp?: string }) ?? {};
@@ -358,7 +413,7 @@ app.post("/api/clients/:id/otp", async (request, reply) => {
     return reply.code(400).send({ ok: false, message: "OTP must be 4 to 8 digits" });
   }
 
-  const saved = recordOtp(existing.phone, otp, "Manual (Dashboard)", `Manual OTP entered: ${otp}`);
+  const saved = await recordOtp(existing.phone, otp, "Manual (Dashboard)", `Manual OTP entered: ${otp}`);
   if (!saved) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   deliverOtpToSession(existing.id, otp);
@@ -380,7 +435,7 @@ app.patch("/api/clients/:id/status", async (request, reply) => {
     return reply.code(400).send({ ok: false, message: "Invalid status" });
   }
 
-  const updated = updateClientStatus(id, parsedStatus.data, body.statusNote, body.selectedDate);
+  const updated = await updateClientStatus(id, parsedStatus.data, body.statusNote, body.selectedDate);
   if (!updated) return reply.code(404).send({ ok: false, message: "Client not found" });
 
   broadcastSse({ type: "clients_updated" });
@@ -389,7 +444,7 @@ app.patch("/api/clients/:id/status", async (request, reply) => {
 
 app.post("/api/batches/start", async (request) => {
   const body = (request.body as { clientIds?: number[] }) ?? {};
-  const ids = body.clientIds ?? listClients().map((c) => c.id);
+  const ids = body.clientIds ?? (await listClients()).map((c) => c.id);
   for (const id of ids) {
     void startClientSession(id);
   }
@@ -398,13 +453,50 @@ app.post("/api/batches/start", async (request) => {
 
 app.delete("/api/clients/:id", async (request, reply) => {
   const id = Number((request.params as { id: string }).id);
-  const existing = getClientById(id);
   await closeClientSession(id);
-  const deleted = deleteClient(id);
+  const deleted = await deleteClient(id);
   if (!deleted) return reply.code(404).send({ ok: false, message: "Client not found" });
-  if (existing) {
-    void deleteClientFromSupabase(normalizePhone(existing.phone));
+  broadcastSse({ type: "clients_updated" });
+  return { ok: true };
+});
+
+// ---------------------------------------------------------------------------
+// Device Pairing Keys Endpoints (stored in Supabase)
+// ---------------------------------------------------------------------------
+
+app.get("/api/keys", async () => ({
+  keys: await listDeviceKeys(),
+  supabaseEnabled: isSupabaseEnabled(),
+}));
+
+app.post("/api/keys", async (request, reply) => {
+  const parsed = CreateDeviceKeySchema.safeParse(request.body);
+  if (!parsed.success) {
+    return reply.code(400).send({
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid key request",
+    });
   }
+
+  const key = await upsertDeviceKey(parsed.data.phone, parsed.data.label);
+  broadcastSse({ type: "keys_updated" });
+  broadcastSse({ type: "clients_updated" });
+  return reply.code(201).send({ ok: true, key });
+});
+
+app.delete("/api/keys/:id", async (request, reply) => {
+  const id = Number((request.params as { id: string }).id);
+  const removed = await deleteDeviceKey(id);
+  if (!removed) return reply.code(404).send({ ok: false, message: "Key not found" });
+
+  broadcastSse({ type: "keys_updated" });
+  broadcastSse({ type: "clients_updated" });
+  return { ok: true };
+});
+
+app.delete("/api/keys", async () => {
+  await deleteAllDeviceKeys();
+  broadcastSse({ type: "keys_updated" });
   broadcastSse({ type: "clients_updated" });
   return { ok: true };
 });
@@ -426,8 +518,9 @@ if (WEB_DIST_DIR && fs.existsSync(WEB_DIST_DIR)) {
       return reply.code(404).send({ ok: false, message: "Not found" });
     }
     const candidate = path.resolve(WEB_DIST_DIR, urlPath || "index.html");
+    const relative = path.relative(WEB_DIST_DIR, candidate);
     const safeFile =
-      candidate.startsWith(path.resolve(WEB_DIST_DIR)) &&
+      relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) &&
       fs.existsSync(candidate) &&
       fs.statSync(candidate).isFile()
         ? candidate
@@ -439,29 +532,32 @@ if (WEB_DIST_DIR && fs.existsSync(WEB_DIST_DIR)) {
 }
 
 async function startServer() {
-  await app.register(cors, { origin: true });
   await app.register(multipart, { limits: { fileSize: 20 * 1024 * 1024 } });
   if (isSupabaseEnabled()) {
     startSupabaseRealtime({
-      onOtpInsert: (phone, otp, sender, message) => {
-        const saved = recordOtp(phone, otp, sender, message);
-        if (saved) {
-          deliverOtpToSession(saved.client.id, otp);
+      onOtpReceived: async (phoneNormalized, otp) => {
+        const client = await getClientByPhone(phoneNormalized);
+        if (client) {
+          deliverOtpToSession(client.id, otp);
           broadcastSse({
             type: "otp_received",
-            clientId: saved.client.id,
-            phone: saved.client.phone,
+            clientId: client.id,
+            phone: client.phone,
             otp,
           });
-          broadcastSse({ type: "clients_updated" });
         }
-      },
-      onClientUpdate: () => {
         broadcastSse({ type: "clients_updated" });
+      },
+      onClientsChanged: () => {
+        broadcastSse({ type: "clients_updated" });
+      },
+      onKeysChanged: () => {
+        broadcastSse({ type: "keys_updated" });
       },
     });
   }
-  await app.listen({ port: PORT, host: HOST });
+  const address = await app.listen({ port: PORT, host: HOST });
+  process.send?.(address);
 }
 
 startServer().catch((err) => {

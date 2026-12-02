@@ -5,7 +5,7 @@
   "description": "IVAC OTP & Appointment Automation Desktop App",
   "main": "dist/main.js",
   "scripts": {
-    "dev": "tsc && electron .",
+    "dev": "pnpm build && electron .",
     "build": "tsc && node scripts/prepare-resources.mjs",
     "package": "pnpm build && electron-builder --win portable dir",
     "typecheck": "tsc --noEmit"
@@ -33,6 +33,7 @@
       "package.json"
     ],
     "win": {
+      "icon": "bundle/icon.ico",
       "target": [
         "portable",
         "dir"

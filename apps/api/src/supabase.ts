@@ -3,11 +3,12 @@ import path from "node:path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 
-// Load .env from current working directory, repo root, or IVAC_DATA_DIR (Electron userData)
+// Load .env from IVAC_DATA_DIR (userData override), bundled .exe .env, cwd, or repo root
 for (const candidate of [
+  process.env.IVAC_DATA_DIR ? path.join(process.env.IVAC_DATA_DIR, ".env") : "",
+  process.env.IVAC_BUNDLE_ENV?.trim() ?? "",
   path.resolve(process.cwd(), ".env"),
   path.resolve(process.cwd(), "../../.env"),
-  process.env.IVAC_DATA_DIR ? path.join(process.env.IVAC_DATA_DIR, ".env") : "",
 ]) {
   if (candidate && fs.existsSync(candidate)) {
     dotenv.config({ path: candidate });
@@ -16,7 +17,7 @@ for (const candidate of [
 
 const SUPABASE_URL = process.env.SUPABASE_URL?.trim() ?? "";
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "";
-const PDF_BUCKET = process.env.SUPABASE_PDF_BUCKET?.trim() || "client-pdfs";
+export const PDF_BUCKET = process.env.SUPABASE_PDF_BUCKET?.trim() || "client-pdfs";
 
 let client: SupabaseClient | null = null;
 
@@ -34,148 +35,116 @@ export function getSupabase(): SupabaseClient | null {
   return client;
 }
 
-export interface SupabaseClientPayload {
-  phone: string;
-  phoneNormalized: string;
-  fullName: string;
-  password?: string;
-  selectedDate: string | null;
-  status: string;
-  statusNote: string | null;
-  deviceId: string | null;
-  appVersion: string | null;
-  lastHeartbeatAt: string | null;
-  latestOtp: string | null;
-  latestOtpAt: string | null;
-  notes: string;
-}
-
-export async function syncClientToSupabase(payload: SupabaseClientPayload): Promise<void> {
+export function requireSupabase(): SupabaseClient {
   const sb = getSupabase();
-  if (!sb) return;
-  try {
-    const row: Record<string, unknown> = {
-      phone: payload.phone,
-      phone_normalized: payload.phoneNormalized,
-      full_name: payload.fullName,
-      selected_date: payload.selectedDate,
-      status: payload.status,
-      status_note: payload.statusNote,
-      device_id: payload.deviceId,
-      app_version: payload.appVersion,
-      last_heartbeat_at: payload.lastHeartbeatAt,
-      latest_otp: payload.latestOtp,
-      latest_otp_at: payload.latestOtpAt,
-      notes: payload.notes,
-      updated_at: new Date().toISOString(),
-    };
-    if (payload.password !== undefined) {
-      row.ivac_password = payload.password;
-    }
-    await sb.from("clients").upsert(row, { onConflict: "phone_normalized" });
-  } catch (err) {
-    console.error("[supabase] syncClient failed:", err);
+  if (!sb) {
+    throw new Error(
+      "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env",
+    );
   }
+  return sb;
 }
 
-export async function deleteClientFromSupabase(phoneNormalized: string): Promise<void> {
-  const sb = getSupabase();
-  if (!sb) return;
-  try {
-    await sb.from("clients").delete().eq("phone_normalized", phoneNormalized);
-  } catch (err) {
-    console.error("[supabase] deleteClient failed:", err);
-  }
-}
-
-export async function uploadPdfToSupabase(
+export async function uploadPdfBufferToSupabase(
   phoneNormalized: string,
   originalName: string,
-  localPath: string,
-): Promise<void> {
-  const sb = getSupabase();
-  if (!sb || !fs.existsSync(localPath)) return;
-  try {
-    const fileBuffer = fs.readFileSync(localPath);
-    const storagePath = `${phoneNormalized}/${path.basename(localPath)}`;
-    await sb.storage.from(PDF_BUCKET).upload(storagePath, fileBuffer, {
-      contentType: "application/pdf",
-      upsert: true,
-    });
-
-    const { data: row } = await sb
-      .from("clients")
-      .select("id")
-      .eq("phone_normalized", phoneNormalized)
-      .maybeSingle();
-
-    if (row?.id) {
-      await sb.from("client_pdfs").insert({
-        client_id: row.id,
-        original_name: originalName,
-        storage_path: storagePath,
-      });
-    }
-  } catch (err) {
-    console.error("[supabase] uploadPdf failed:", err);
+  buffer: Buffer,
+): Promise<string> {
+  const sb = requireSupabase();
+  const safeName = path.basename(originalName || "webfile.pdf").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const storagePath = `${phoneNormalized}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName}`;
+  const { error } = await sb.storage.from(PDF_BUCKET).upload(storagePath, buffer, {
+    contentType: "application/pdf",
+    upsert: true,
+  });
+  if (error) {
+    throw new Error(`Failed to upload PDF to Supabase Storage: ${error.message}`);
   }
+  return storagePath;
 }
 
-export async function ensurePdfLocalFromSupabase(
-  localPath: string,
-  phoneNormalized: string,
-  uploadsDir: string,
+export async function downloadPdfFromSupabase(
+  storagePath: string,
+  targetDir: string,
 ): Promise<string | null> {
-  if (localPath && fs.existsSync(localPath)) {
-    return localPath;
+  if (!storagePath) return null;
+  // If it's already an existing local file (e.g. in test mode), return it directly
+  if (fs.existsSync(storagePath)) {
+    return storagePath;
   }
+
   const sb = getSupabase();
   if (!sb) return null;
 
-  try {
-    const storagePath = `${phoneNormalized}/${path.basename(localPath)}`;
-    const { data, error } = await sb.storage.from(PDF_BUCKET).download(storagePath);
-    if (error || !data) return null;
-
-    fs.mkdirSync(uploadsDir, { recursive: true });
-    const targetPath = path.join(uploadsDir, path.basename(localPath));
-    const arrayBuffer = await data.arrayBuffer();
-    fs.writeFileSync(targetPath, Buffer.from(arrayBuffer));
-    return targetPath;
-  } catch (err) {
-    console.error("[supabase] downloadPdf failed:", err);
+  const { data, error } = await sb.storage.from(PDF_BUCKET).download(storagePath);
+  if (error || !data) {
+    console.error("[supabase] downloadPdf failed:", error?.message);
     return null;
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const targetPath = path.join(targetDir, path.basename(storagePath));
+  const arrayBuffer = await data.arrayBuffer();
+  fs.writeFileSync(targetPath, Buffer.from(arrayBuffer));
+  return targetPath;
+}
+
+export async function deletePdfFromSupabase(storagePath: string): Promise<void> {
+  if (!storagePath) return;
+  const sb = getSupabase();
+  if (!sb) return;
+  const { error } = await sb.storage.from(PDF_BUCKET).remove([storagePath]);
+  if (error) {
+    console.error("[supabase] deletePdf failed:", error.message);
   }
 }
 
 export function startSupabaseRealtime(handlers: {
-  onOtpInsert: (phone: string, otp: string, sender: string | null, message: string) => void;
-  onClientUpdate: () => void;
+  onOtpReceived: (phoneNormalized: string, otp: string) => void | Promise<void>;
+  onClientsChanged?: () => void;
+  onKeysChanged?: () => void;
 }): void {
   const sb = getSupabase();
   if (!sb) return;
 
-  sb.channel("ivac-realtime")
+  sb.channel("ivac-3table-realtime")
     .on(
       "postgres_changes",
-      { event: "INSERT", schema: "public", table: "sms_logs" },
+      { event: "*", schema: "public", table: "device_activity" },
       (payload) => {
-        const row = payload.new as {
-          phone?: string;
-          otp?: string;
-          sender?: string | null;
-          message?: string;
-        };
-        if (row.phone && row.otp) {
-          handlers.onOtpInsert(row.phone, row.otp, row.sender ?? null, row.message ?? "");
+        if (payload.eventType === "UPDATE" || payload.eventType === "INSERT") {
+          const next = payload.new as {
+            phone_normalized?: string;
+            latest_otp?: string | null;
+            latest_otp_at?: string | null;
+          } | null;
+          const prev = payload.old as {
+            latest_otp_at?: string | null;
+          } | null;
+          if (
+            next?.phone_normalized &&
+            next.latest_otp &&
+            next.latest_otp_at &&
+            next.latest_otp_at !== prev?.latest_otp_at
+          ) {
+            void handlers.onOtpReceived(String(next.phone_normalized), String(next.latest_otp));
+          }
         }
+        handlers.onClientsChanged?.();
       },
     )
     .on(
       "postgres_changes",
-      { event: "UPDATE", schema: "public", table: "clients" },
+      { event: "*", schema: "public", table: "clients" },
       () => {
-        handlers.onClientUpdate();
+        handlers.onClientsChanged?.();
+      },
+    )
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "device_keys" },
+      () => {
+        handlers.onKeysChanged?.();
       },
     )
     .subscribe((status) => {

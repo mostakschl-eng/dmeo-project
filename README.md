@@ -1,6 +1,6 @@
 # IVAC OTP & Appointment Automation
 
-Automated Indian Visa Application Center (IVAC) appointment booking dashboard, Playwright browser automation, Android SMS OTP bridge, and standalone Windows Desktop app (`.exe`) with optional **Supabase** cloud database, PDF storage, and Realtime OTP sync.
+The Windows desktop app (`.exe`) bundles the operator dashboard, a local API, and Playwright. Client records and PDFs live on the PC. The Android app uses Supabase for device pairing, health, and the OTP relay.
 
 ---
 
@@ -9,14 +9,14 @@ Automated Indian Visa Application Center (IVAC) appointment booking dashboard, P
 ```text
 ivac-otp-automotion/
 ├── apps/
-│   ├── api/          # Fastify API, SQLite cache, Supabase sync, Playwright automation & Demo Portal
+│   ├── api/          # Fastify API, SQLite database, Supabase relay, Playwright and demo portal
 │   ├── web/          # React + Vite + Tailwind operator dashboard
 │   └── desktop/      # Electron wrapper & Windows .exe packager
 ├── packages/
 │   └── shared/       # Shared Zod schemas & TypeScript types
 ├── android/          # Android SMS OTP forwarder app
 └── supabase/
-    └── schema.sql    # Postgres tables, private PDF bucket, RLS, Realtime & Android RPCs
+    └── schema.sql    # Device relay tables, RLS, Realtime and Android RPCs
 ```
 
 ---
@@ -32,7 +32,7 @@ ivac-otp-automotion/
    pnpm dev
    ```
    - Web dashboard: `http://localhost:5173`
-   - API server: `http://127.0.0.1:4173`
+   - API server: `http://127.0.0.1:4173` (the packaged app uses an OS-assigned local port)
 
 ---
 
@@ -69,27 +69,28 @@ Outputs:
 
 ---
 
-## Supabase Setup (Optional Cloud DB + PDF Storage + Realtime OTP)
+## Supabase Setup (Full Cloud Database, Private PDF Bucket & Realtime OTP)
 
-By default, the app runs 100% locally with SQLite (`apps/api/data/ivac.db`). To enable Supabase so your clients, PDFs, and Android OTPs sync over the internet:
+All clients, IVAC passwords, PDFs, Device Keys, heartbeats, and OTPs are stored in **Supabase** so the dashboard and Windows `.exe` work seamlessly on any PC.
 
-1. Open your **Supabase Dashboard → SQL Editor** and run the full script in [`supabase/schema.sql`](supabase/schema.sql).
-   - Creates `clients`, `client_pdfs`, `sms_logs` tables with Row Level Security (RLS).
-   - Creates private storage bucket `client-pdfs`.
-   - Enables Realtime on `sms_logs` and `clients`.
-   - Creates `device_connect` and `device_submit_otp` RPCs for the Android app.
-2. Copy `.env.example` to `.env` in the repo root (or in Electron's `%APPDATA%\IVAC Automation\.env` for the packaged `.exe`):
+1. **Schema** ([`supabase/schema.sql`](supabase/schema.sql)):
+   - `device_keys` (parent), `device_heartbeats`, `device_otps` (`ON DELETE CASCADE`).
+   - `clients` (linked to `device_keys`), `client_pdfs`, and private Storage bucket `client-pdfs`.
+   - **Write-Only Mobile Security**: `anon` has **zero `SELECT` / `UPDATE` / `DELETE` permissions** on all tables and storage. The Android APK embeds `SUPABASE_URL` + `anon` key and can only call `device_health`, `device_connect`, and `device_submit_otp` RPCs using a valid **Phone + Pair Key**.
+2. **Enable on PC / `.exe`**:
+   Copy `.env.example` to `.env` in the repo root (or in `%APPDATA%\IVAC Automation\.env` for the packaged `.exe`) and set your `SUPABASE_SERVICE_ROLE_KEY`:
    ```env
-   SUPABASE_URL=https://YOUR_PROJECT.supabase.co
+   SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
    SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
    SUPABASE_PDF_BUCKET=client-pdfs
    ```
-3. Restart the API or Desktop app.
-   - New clients, status updates, and uploaded PDFs sync to Supabase automatically.
-   - PDFs uploaded on another PC are automatically downloaded from Supabase Storage when starting a session.
-   - OTPs inserted into Supabase by the Android app are delivered instantly via Supabase Realtime.
+3. **Pairing an Android Phone**:
+   - Open the dashboard → click **Generate Key** (or go to the **Keys** tab).
+   - Enter the client/phone number and copy the generated `IVAC-XXXX-XXXX` Pair Key.
+   - Enter the Phone Number + Pair Key in the Android app (no server IP needed).
+   - You can revoke a single key or click **Remove All Keys** in the **Keys** tab at any time.
 
-> **Security**: Never commit `.env` or put `SUPABASE_SERVICE_ROLE_KEY` in `apps/web` or the Android app. The Android app should use the `anon` key with the `device_connect` / `device_submit_otp` RPCs (or your local `/device/*` endpoints with `DEVICE_TOKEN`).
+> **Security**: Never commit `.env` or put `SUPABASE_SERVICE_ROLE_KEY` in `apps/web` or the Android app. The Android app uses only the `anon` key with write-only RPCs.
 
 ---
 

@@ -29,6 +29,16 @@ android {
             "DEVICE_TOKEN",
             "\"8da7b21834a22b437cd1217cf28df6ecf2e7d2b352052a9f\""
         )
+        buildConfigField(
+            "String",
+            "SUPABASE_URL",
+            "\"https://rcfcbmalgwxvxnqryikh.supabase.co\""
+        )
+        buildConfigField(
+            "String",
+            "SUPABASE_ANON_KEY",
+            "\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJjZmNibWFsZ3d4dnhucXJ5aWtoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNzQzMDgsImV4cCI6MjExMTc1MDMwOH0.Oag1HGX3jBJGlG20VpVgXHAUrGPbQ_abcBWbn6hmOqQ\""
+        )
     }
 
     signingConfigs {

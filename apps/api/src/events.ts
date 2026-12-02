@@ -4,11 +4,11 @@ import type { SseEvent } from "@ivac/shared";
 const subscribers = new Set<FastifyReply>();
 
 export function subscribeSse(reply: FastifyReply) {
+  reply.hijack();
   reply.raw.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache, no-transform",
     Connection: "keep-alive",
-    "Access-Control-Allow-Origin": "*",
   });
   reply.raw.write(`data: ${JSON.stringify({ type: "clients_updated" })}\n\n`);
   subscribers.add(reply);

@@ -13,10 +13,15 @@ export const ClientStatus = z.enum([
 ]);
 export type ClientStatus = z.infer<typeof ClientStatus>;
 
+export const SlotMode = z.enum(["auto", "preferred"]);
+export type SlotMode = z.infer<typeof SlotMode>;
+
 export const CreateClientSchema = z.object({
   phone: z.string().trim().min(6, "Phone number must be at least 6 characters"),
   fullName: z.string().trim().min(1, "Client name is required"),
   ivacPassword: z.string().trim().min(1, "IVAC password is required"),
+  slotMode: SlotMode.optional().default("auto"),
+  preferredDates: z.array(z.string().trim().min(1)).optional().default([]),
   notes: z.string().trim().optional().default(""),
 });
 export type CreateClientInput = z.infer<typeof CreateClientSchema>;
@@ -36,6 +41,24 @@ export const DeviceOtpSchema = z.object({
 });
 export type DeviceOtpInput = z.infer<typeof DeviceOtpSchema>;
 
+export const CreateDeviceKeySchema = z.object({
+  phone: z.string().trim().min(6, "Phone number must be at least 6 characters"),
+  label: z.string().trim().optional().default(""),
+});
+export type CreateDeviceKeyInput = z.infer<typeof CreateDeviceKeySchema>;
+
+export interface DeviceKeyRecord {
+  id: number;
+  phone: string;
+  phoneNormalized: string;
+  pairKey: string;
+  label: string;
+  deviceId: string | null;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ClientPdfRecord {
   id: number;
   clientId: number;
@@ -49,6 +72,8 @@ export interface ClientRecord {
   phone: string;
   fullName: string;
   hasPassword: boolean;
+  slotMode: SlotMode;
+  preferredDates: string[];
   selectedDate: string | null;
   pdfOriginalName: string | null;
   pdfStoredPath: string | null;
@@ -87,5 +112,6 @@ export interface DashboardSummary {
 
 export type SseEvent =
   | { type: "clients_updated" }
+  | { type: "keys_updated" }
   | { type: "otp_received"; clientId: number; phone: string; otp: string }
   | { type: "manual_action_required"; clientId: number; phone: string; reason: string };

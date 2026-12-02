@@ -1,8 +1,10 @@
 package com.ivac.otpbridge.sms
 
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import android.provider.Telephony
 import android.util.Log
 import com.ivac.otpbridge.data.BridgeClient
@@ -14,6 +16,7 @@ import kotlinx.coroutines.launch
 
 class SmsReceiver : BroadcastReceiver() {
 
+    @SuppressLint("HardwareIds")
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
 
@@ -30,26 +33,29 @@ class SmsReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val config = BridgeSettings.load(context)
-                if (config.serverUrl.isBlank() || config.phone.isBlank()) return@launch
+                if (config.phone.isBlank() || config.pairKey.isBlank()) return@launch
+
+                val deviceId = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ANDROID_ID,
+                ).orEmpty()
 
                 var result = BridgeClient.sendOtp(
-                    serverUrl = config.serverUrl,
                     phone = config.phone,
+                    pairKey = config.pairKey,
+                    deviceId = deviceId,
                     otp = otp,
                     sender = sender,
                     message = message,
                 )
 
                 var retries = 0
-                while (
-                    !result.ok &&
-                    result.message.contains("No application is waiting", ignoreCase = true) &&
-                    retries < MAX_RETRIES
-                ) {
+                while (!result.ok && result.statusCode >= 500 && retries < MAX_RETRIES) {
                     delay(RETRY_DELAY_MS)
                     result = BridgeClient.sendOtp(
-                        serverUrl = config.serverUrl,
                         phone = config.phone,
+                        pairKey = config.pairKey,
+                        deviceId = deviceId,
                         otp = otp,
                         sender = sender,
                         message = message,
@@ -58,7 +64,7 @@ class SmsReceiver : BroadcastReceiver() {
                 }
 
                 if (result.ok) {
-                    Log.i(TAG, "OTP delivered")
+                    Log.i(TAG, "OTP delivered to Supabase")
                 } else {
                     Log.w(TAG, "OTP rejected: ${result.message}")
                 }
@@ -72,8 +78,8 @@ class SmsReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "IvacOtpBridge"
-        private const val MAX_RETRIES = 5
-        private const val RETRY_DELAY_MS = 3_000L
+        private const val MAX_RETRIES = 3
+        private const val RETRY_DELAY_MS = 2_000L
 
         private val RELEVANT_SMS_REGEX = Regex(
             pattern = """(ivac|otp|one[ -]?time|verification|verify|code|পাসকোড|কোড)""",

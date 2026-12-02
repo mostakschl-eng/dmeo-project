@@ -24,11 +24,12 @@ enum class ConnectionState {
 }
 
 data class BridgeUiState(
-    val serverUrl: String = "",
     val phone: String = "",
+    val pairKey: String = "",
     val connectionState: ConnectionState = ConnectionState.IDLE,
-    val statusMessage: String = "Enter your server URL and IVAC phone number to connect.",
+    val statusMessage: String = "Enter your IVAC phone number and Pair Key from the dashboard.",
     val smsPermissionGranted: Boolean = false,
+    val smsPermissionDenied: Boolean = false,
 )
 
 class BridgeViewModel(application: Application) : AndroidViewModel(application) {
@@ -40,50 +41,46 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val saved = BridgeSettings.load(application)
         _uiState.update {
             it.copy(
-                serverUrl = saved.serverUrl,
                 phone = saved.phone,
+                pairKey = saved.pairKey,
             )
         }
-    }
-
-    fun onServerUrlChange(value: String) {
-        _uiState.update { it.copy(serverUrl = value) }
     }
 
     fun onPhoneChange(value: String) {
         _uiState.update { it.copy(phone = value) }
     }
 
-    fun onSmsPermissionResult(granted: Boolean) {
+    fun onPairKeyChange(value: String) {
+        _uiState.update { it.copy(pairKey = value.uppercase()) }
+    }
+
+    fun onSmsPermissionResult(granted: Boolean, requested: Boolean = false) {
         _uiState.update { state ->
             state.copy(
                 smsPermissionGranted = granted,
-                connectionState = if (!granted && state.connectionState == ConnectionState.IDLE) {
-                    ConnectionState.IDLE
-                } else {
-                    state.connectionState
-                },
+                smsPermissionDenied = !granted && (requested || state.smsPermissionDenied),
             )
         }
     }
 
     @SuppressLint("HardwareIds")
     fun saveAndConnect(onNeedSmsPermission: () -> Unit) {
-        val url = _uiState.value.serverUrl.trim().trimEnd('/')
         val phone = _uiState.value.phone.trim()
+        val pairKey = _uiState.value.pairKey.trim().uppercase()
 
-        if (!url.startsWith("http", ignoreCase = true) || phone.length < 6) {
+        if (phone.length < 6 || pairKey.length < 4) {
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.ERROR,
-                    statusMessage = "Please enter a valid http(s) server URL and IVAC phone number.",
+                    statusMessage = "Please enter a valid IVAC phone number and Pair Key.",
                 )
             }
             return
         }
 
         val app = getApplication<Application>()
-        BridgeSettings.save(app, url, phone)
+        BridgeSettings.save(app, phone = phone, pairKey = pairKey)
         HeartbeatWorker.schedule(app)
         onNeedSmsPermission()
 
@@ -94,17 +91,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
         _uiState.update {
             it.copy(
-                serverUrl = url,
                 phone = phone,
+                pairKey = pairKey,
                 connectionState = ConnectionState.CONNECTING,
-                statusMessage = "Connecting to server...",
+                statusMessage = "Verifying Pair Key...",
             )
         }
 
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    BridgeClient.connect(serverUrl = url, phone = phone, deviceId = deviceId)
+                    BridgeClient.connect(phone = phone, pairKey = pairKey, deviceId = deviceId)
                 }
             }
 
@@ -119,7 +116,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                         } else {
                             it.copy(
                                 connectionState = ConnectionState.ERROR,
-                                statusMessage = "Server rejected (${response.statusCode}): ${response.message}",
+                                statusMessage = response.message,
                             )
                         }
                     }
@@ -136,28 +133,36 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    @SuppressLint("HardwareIds")
     fun checkHealth() {
-        val url = _uiState.value.serverUrl.trim().trimEnd('/')
-        if (!url.startsWith("http", ignoreCase = true)) {
+        val phone = _uiState.value.phone.trim()
+        val pairKey = _uiState.value.pairKey.trim().uppercase()
+        if (phone.length < 6 || pairKey.length < 4) {
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.ERROR,
-                    statusMessage = "Enter a valid server URL first.",
+                    statusMessage = "Enter your phone number and Pair Key first.",
                 )
             }
             return
         }
 
+        val app = getApplication<Application>()
+        val deviceId = Settings.Secure.getString(
+            app.contentResolver,
+            Settings.Secure.ANDROID_ID,
+        ).orEmpty()
+
         _uiState.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTING,
-                statusMessage = "Checking server health...",
+                statusMessage = "Checking connection...",
             )
         }
 
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { BridgeClient.health(url) }
+                runCatching { BridgeClient.health(phone, pairKey, deviceId) }
             }
 
             result.fold(
@@ -166,9 +171,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             connectionState = if (response.ok) ConnectionState.CONNECTED else ConnectionState.ERROR,
                             statusMessage = if (response.ok) {
-                                "Server is healthy (${response.statusCode})."
+                                "Bridge is healthy and authorized."
                             } else {
-                                "Health check failed (${response.statusCode}): ${response.message}"
+                                response.message
                             },
                         )
                     }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { ClientRecord, ClientStatus, DashboardSummary } from "@ivac/shared";
+import type { ClientRecord, ClientStatus, DashboardSummary, DeviceKeyRecord } from "@ivac/shared";
 import {
   AlertTriangle,
   Check,
@@ -7,6 +7,8 @@ import {
   Clock,
   Copy,
   FileText,
+  KeyRound,
+  Lock,
   MessageSquare,
   Moon,
   Pause,
@@ -24,8 +26,12 @@ import {
 } from "lucide-react";
 import {
   continueClientSession,
+  deleteAllDeviceKeys,
   deleteClient,
+  deleteDeviceKey,
+  fetchClientPassword,
   fetchClients,
+  fetchDeviceKeys,
   pauseClientSession,
   restartClientSession,
   startBatch,
@@ -36,7 +42,9 @@ import {
   uploadClientPdfs,
 } from "./api";
 import { AddClientModal } from "./components/AddClientModal";
+import { GenerateKeyModal } from "./components/GenerateKeyModal";
 import { SmsDrawer } from "./components/SmsDrawer";
+import { parseManualOtp } from "./manual-otp";
 
 const STATUS_META: Record<ClientStatus, { label: string; classes: string }> = {
   created: {
@@ -113,17 +121,31 @@ function formatLastUpdate(iso: string): string {
   });
 }
 
+function normalizePhoneKey(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.startsWith("880") && digits.length >= 13) {
+    return digits.slice(2);
+  }
+  return digits;
+}
+
 export function App() {
+  const [activeTab, setActiveTab] = useState<"automation" | "keys">("automation");
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [summary, setSummary] = useState<DashboardSummary>(EMPTY_SUMMARY);
+  const [keys, setKeys] = useState<DeviceKeyRecord[]>([]);
+  const [supabaseEnabled, setSupabaseEnabled] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "online" | "manual" | "completed">(
     "all",
   );
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [addOpen, setAddOpen] = useState(false);
+  const [generateKeyOpen, setGenerateKeyOpen] = useState(false);
   const [smsClient, setSmsClient] = useState<ClientRecord | null>(null);
   const [copiedOtpId, setCopiedOtpId] = useState<number | null>(null);
+  const [copiedPassId, setCopiedPassId] = useState<number | null>(null);
+  const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
   const [manualOtpMap, setManualOtpMap] = useState<Record<number, string>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -151,8 +173,19 @@ export function App() {
     }
   };
 
+  const loadKeys = async () => {
+    try {
+      const data = await fetchDeviceKeys();
+      setKeys(data.keys);
+      setSupabaseEnabled(data.supabaseEnabled);
+    } catch {
+      // ignore transient error
+    }
+  };
+
   useEffect(() => {
     void loadData();
+    void loadKeys();
 
     const events = new EventSource("/api/events");
     events.onmessage = (event) => {
@@ -164,6 +197,9 @@ export function App() {
         } else if (parsed.type === "manual_action_required") {
           setToast(`Manual action needed for ${parsed.phone}`);
           setTimeout(() => setToast(null), 6000);
+        } else if (parsed.type === "keys_updated") {
+          void loadKeys();
+          return;
         }
       } catch {
         // ignore
@@ -174,6 +210,14 @@ export function App() {
     return () => events.close();
   }, []);
 
+  const keyByPhone = useMemo(() => {
+    const map = new Map<string, DeviceKeyRecord>();
+    for (const k of keys) {
+      map.set(k.phoneNormalized, k);
+    }
+    return map;
+  }, [keys]);
+
   const filteredClients = useMemo(() => {
     return clients.filter((c) => {
       if (statusFilter === "online" && !c.appOnline) return false;
@@ -181,12 +225,14 @@ export function App() {
       if (statusFilter === "completed" && c.status !== "completed") return false;
       if (!search.trim()) return true;
       const q = search.toLowerCase();
+      const linkedKey = keyByPhone.get(normalizePhoneKey(c.phone));
       return (
         c.phone.toLowerCase().includes(q) ||
-        c.fullName.toLowerCase().includes(q)
+        c.fullName.toLowerCase().includes(q) ||
+        (linkedKey?.pairKey.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [clients, search, statusFilter]);
+  }, [clients, keyByPhone, search, statusFilter]);
 
   const toggleSelect = (id: number) => {
     setSelectedIds((prev) =>
@@ -209,22 +255,23 @@ export function App() {
     setTimeout(() => setCopiedOtpId(null), 1500);
   };
 
-  const handleManualOtpInput = async (clientId: number, raw: string, submitNow = false) => {
-    const digits = raw.replace(/\D/g, "").slice(0, 8);
-    setManualOtpMap((prev) => ({ ...prev, [clientId]: digits }));
-
-    if ((submitNow && digits.length >= 4) || digits.length === 6) {
-      try {
-        await submitManualOtp(clientId, digits);
-        setManualOtpMap((prev) => {
-          const next = { ...prev };
-          delete next[clientId];
-          return next;
-        });
-      } catch (err) {
-        setToast(err instanceof Error ? err.message : "Failed to submit OTP");
-        setTimeout(() => setToast(null), 4000);
-      }
+  const submitOtpDraft = async (clientId: number) => {
+    const digits = manualOtpMap[clientId] ?? "";
+    if (!/^\d{4,8}$/.test(digits)) {
+      setToast("Enter a 4 to 8 digit OTP");
+      setTimeout(() => setToast(null), 4000);
+      return;
+    }
+    try {
+      await submitManualOtp(clientId, digits);
+      setManualOtpMap((prev) => {
+        const next = { ...prev };
+        delete next[clientId];
+        return next;
+      });
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Failed to submit OTP");
+      setTimeout(() => setToast(null), 4000);
     }
   };
 
@@ -274,6 +321,15 @@ export function App() {
             )}
             <button
               type="button"
+              onClick={() => setGenerateKeyOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-teal-500/40 bg-teal-500/10 px-3.5 py-2 text-sm font-semibold text-teal-700 hover:bg-teal-500/20 dark:text-teal-300"
+              title="Generate Android pairing key"
+            >
+              <KeyRound className="h-4 w-4" />
+              Generate Key
+            </button>
+            <button
+              type="button"
               onClick={() => setAddOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-teal-500 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
             >
@@ -283,11 +339,174 @@ export function App() {
           </div>
         </header>
 
+        {/* Top Navigation Tabs */}
+        <nav className="flex items-center gap-2 border-b border-slate-200 pb-2 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setActiveTab("automation")}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              activeTab === "automation"
+                ? "bg-slate-900 text-white dark:bg-teal-500 dark:text-slate-950"
+                : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Play className="h-4 w-4" />
+            Automation
+            <span className="rounded-full bg-black/15 px-2 py-0.5 text-xs dark:bg-black/25">
+              {clients.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("keys");
+              void loadKeys();
+            }}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              activeTab === "keys"
+                ? "bg-slate-900 text-white dark:bg-teal-500 dark:text-slate-950"
+                : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <KeyRound className="h-4 w-4" />
+            Keys
+            <span className="rounded-full bg-black/15 px-2 py-0.5 text-xs dark:bg-black/25">
+              {keys.length}
+            </span>
+          </button>
+        </nav>
+
         {toast && (
           <div className="rounded-xl border border-teal-500/40 bg-teal-500/15 px-4 py-3 text-sm font-medium text-teal-800 dark:text-teal-200">
             {toast}
           </div>
         )}
+
+        {activeTab === "keys" ? (
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Device Pairing Keys
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {supabaseEnabled
+                    ? "Synced with Supabase. Only phones with a valid Phone + Key can connect and forward OTPs."
+                    : "Local SQLite mode (set SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY in .env to sync keys to Supabase)."}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setGenerateKeyOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-500 dark:bg-teal-500 dark:text-slate-950"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Generate Key
+                </button>
+                {keys.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm("Remove ALL device keys? Connected phones will be blocked immediately.")) {
+                        void deleteAllDeviceKeys().then(() => {
+                          setToast("All device keys removed");
+                          setTimeout(() => setToast(null), 4000);
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Remove All Keys
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[760px] text-left text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">Phone</th>
+                      <th className="px-4 py-3">Pair Key</th>
+                      <th className="px-4 py-3">Label</th>
+                      <th className="px-4 py-3">Bound Device</th>
+                      <th className="px-4 py-3">Updated</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {keys.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">
+                          No pairing keys generated yet. Click <strong>Generate Key</strong> to authorize an Android phone.
+                        </td>
+                      </tr>
+                    ) : (
+                      keys.map((k) => (
+                        <tr key={k.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                          <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">
+                            {k.phone}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="inline-flex items-center gap-2 rounded-lg border border-teal-500/30 bg-teal-500/10 px-2.5 py-1 font-mono text-xs font-bold text-teal-700 dark:text-teal-300">
+                              {k.pairKey}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(k.pairKey);
+                                  setCopiedKeyId(k.id);
+                                  setTimeout(() => setCopiedKeyId(null), 1500);
+                                }}
+                                title="Copy key"
+                                className="text-teal-700 hover:text-teal-900 dark:text-teal-300 dark:hover:text-white"
+                              >
+                                {copiedKeyId === k.id ? (
+                                  <Check className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">
+                            {k.label || "—"}
+                          </td>
+                          <td className="px-4 py-3 text-xs">
+                            {k.deviceId ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                                Paired ({k.deviceId.slice(0, 8)}…)
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">Waiting for phone</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500">
+                            {formatLastUpdate(k.updatedAt)}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => void deleteDeviceKey(k.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400 dark:hover:bg-rose-500/20"
+                              title="Revoke and remove key"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <>
 
         {/* KPI Cards */}
         <section className="grid grid-cols-2 gap-4 sm:grid-cols-5">
@@ -342,8 +561,8 @@ export function App() {
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search client or phone..."
-                  className="w-56 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-sm text-slate-900 outline-none focus:border-teal-500 dark:border-slate-800 dark:bg-slate-950 dark:text-white dark:focus:border-teal-400"
+                  placeholder="Search name, phone, or key..."
+                  className="w-60 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-sm text-slate-900 outline-none focus:border-teal-500 dark:border-slate-800 dark:bg-slate-950 dark:text-white dark:focus:border-teal-400"
                 />
               </div>
 
@@ -410,6 +629,7 @@ export function App() {
                 ) : (
                   filteredClients.map((client) => {
                     const meta = STATUS_META[client.status];
+                    const linkedKey = keyByPhone.get(normalizePhoneKey(client.phone));
                     const isRunning =
                       client.status === "logging_in" ||
                       client.status === "waiting_otp" ||
@@ -463,6 +683,15 @@ export function App() {
                                   />
                                   {client.appOnline ? "Online" : "Offline"}
                                 </span>
+                                {linkedKey && (
+                                  <span
+                                    title="Device Pair Key"
+                                    className="inline-flex items-center gap-1 rounded bg-teal-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-teal-700 dark:text-teal-300"
+                                  >
+                                    <KeyRound className="h-2.5 w-2.5" />
+                                    {linkedKey.pairKey}
+                                  </span>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -506,31 +735,36 @@ export function App() {
                           {formatLastUpdate(client.updatedAt)}
                         </td>
 
-                        {/* OTP (Auto from DB/App or Direct Paste when Waiting OTP) */}
+                        {/* OTP from the app or entered manually */}
                         <td className="px-3 py-3">
                           {waitingOtp && !client.latestOtp ? (
                             <input
                               value={manualOtpMap[client.id] ?? ""}
-                              onChange={(e) =>
-                                void handleManualOtpInput(client.id, e.target.value, false)
-                              }
-                              onPaste={(e) => {
-                                const pasted = e.clipboardData.getData("text");
-                                if (pasted) {
-                                  e.preventDefault();
-                                  void handleManualOtpInput(client.id, pasted, true);
+                              onChange={(e) => {
+                                const digits = e.target.value;
+                                if (/^\d{0,8}$/.test(digits)) {
+                                  setManualOtpMap((prev) => ({ ...prev, [client.id]: digits }));
                                 }
+                              }}
+                              onPaste={(e) => {
+                                e.preventDefault();
+                                const digits = parseManualOtp(e.clipboardData.getData("text"));
+                                if (digits === null) {
+                                  setToast("No single OTP found in the pasted text");
+                                  setTimeout(() => setToast(null), 4000);
+                                  return;
+                                }
+                                setManualOtpMap((prev) => ({ ...prev, [client.id]: digits }));
                               }}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  void handleManualOtpInput(
-                                    client.id,
-                                    manualOtpMap[client.id] ?? "",
-                                    true,
-                                  );
+                                if (e.key === "Enter" && !e.repeat) {
+                                  e.preventDefault();
+                                  void submitOtpDraft(client.id);
                                 }
                               }}
-                              placeholder="Paste OTP..."
+                              aria-label="Enter OTP, then press Enter to submit"
+                              placeholder="OTP, then Enter"
+                              inputMode="numeric"
                               maxLength={8}
                               className="w-28 rounded-lg border border-violet-300 bg-violet-50/60 px-2.5 py-1 font-mono text-xs text-slate-900 outline-none focus:border-teal-500 dark:border-violet-500/40 dark:bg-slate-950 dark:text-white dark:focus:border-teal-400"
                             />
@@ -592,6 +826,28 @@ export function App() {
                                   onClick={() => restartClientSession(client.id)}
                                 />
                               </>
+                            )}
+
+                            {client.hasPassword && (
+                              <IconButton
+                                title="Copy IVAC password"
+                                icon={
+                                  copiedPassId === client.id ? (
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Lock className="h-3.5 w-3.5" />
+                                  )
+                                }
+                                onClick={() => {
+                                  void fetchClientPassword(client.id).then((pw) => {
+                                    void navigator.clipboard.writeText(pw);
+                                    setCopiedPassId(client.id);
+                                    setToast(`Password copied for ${client.fullName}`);
+                                    setTimeout(() => setCopiedPassId(null), 1500);
+                                    setTimeout(() => setToast(null), 2500);
+                                  });
+                                }}
+                              />
                             )}
 
                             <IconButton
@@ -658,12 +914,26 @@ export function App() {
             </table>
           </div>
         </section>
+          </>
+        )}
       </div>
 
       <AddClientModal
         open={addOpen}
+        keys={keys}
         onClose={() => setAddOpen(false)}
-        onCreated={loadData}
+        onCreated={() => {
+          void loadData();
+          void loadKeys();
+        }}
+      />
+
+      <GenerateKeyModal
+        open={generateKeyOpen}
+        onClose={() => setGenerateKeyOpen(false)}
+        onGenerated={() => {
+          void loadKeys();
+        }}
       />
 
       <SmsDrawer client={smsClient} onClose={() => setSmsClient(null)} />

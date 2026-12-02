@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import { UPLOADS_DIR, getClientById, getClientPassword, normalizePhone, updateClientStatus } from "./db.js";
+import { UPLOADS_DIR, getClientById, getClientPassword, updateClientStatus } from "./db.js";
 import { broadcastSse } from "./events.js";
-import { ensurePdfLocalFromSupabase } from "./supabase.js";
+import { downloadPdfFromSupabase } from "./supabase.js";
 
 function getPortalUrl(): string {
   return process.env.IVAC_PORTAL_URL?.trim() || "https://appointment.ivacbd.com/";
@@ -199,7 +199,7 @@ async function waitForVerificationOrResume(clientId: number, page: Page): Promis
   const pending = await isVerificationPending(page);
   if (!pending) return;
 
-  updateClientStatus(
+  await updateClientStatus(
     clientId,
     "manual_action",
     "Verification in browser: auto-continues if passed, or click it & Resume.",
@@ -207,7 +207,7 @@ async function waitForVerificationOrResume(clientId: number, page: Page): Promis
   broadcastSse({
     type: "manual_action_required",
     clientId,
-    phone: getClientById(clientId)?.phone ?? "",
+    phone: (await getClientById(clientId))?.phone ?? "",
     reason: "Verification required in browser",
   });
   broadcastSse({ type: "clients_updated" });
@@ -270,18 +270,18 @@ export function deliverOtpToSession(clientId: number, otp: string): boolean {
   return true;
 }
 
-export function waitForClientOtp(clientId: number, timeoutMs = 180_000): Promise<string> {
-  const client = getClientById(clientId);
-  if (!client) return Promise.reject(new Error("Client not found"));
+export async function waitForClientOtp(clientId: number, timeoutMs = 180_000): Promise<string> {
+  const client = await getClientById(clientId);
+  if (!client) throw new Error("Client not found");
 
   if (client.latestOtp && client.latestOtpAt) {
     const ageMs = Date.now() - new Date(client.latestOtpAt).getTime();
     if (ageMs <= 3 * 60_000) {
-      return Promise.resolve(client.latestOtp);
+      return client.latestOtp;
     }
   }
 
-  updateClientStatus(clientId, "waiting_otp", "Step 4/9: Waiting for OTP from app or manual paste");
+  await updateClientStatus(clientId, "waiting_otp", "Step 4/9: Waiting for OTP from app or manual paste");
   broadcastSse({ type: "clients_updated" });
 
   return new Promise((resolve, reject) => {
@@ -308,16 +308,16 @@ export function waitForClientOtp(clientId: number, timeoutMs = 180_000): Promise
   });
 }
 
-export function waitForContinue(
+export async function waitForContinue(
   clientId: number,
   reason: string,
   timeoutMs = 600_000,
 ): Promise<void> {
-  updateClientStatus(clientId, "manual_action", reason);
+  await updateClientStatus(clientId, "manual_action", reason);
   broadcastSse({
     type: "manual_action_required",
     clientId,
-    phone: getClientById(clientId)?.phone ?? "",
+    phone: (await getClientById(clientId))?.phone ?? "",
     reason,
   });
   broadcastSse({ type: "clients_updated" });
@@ -357,12 +357,12 @@ export function resumeClientSession(clientId: number): boolean {
 }
 
 export async function startClientSession(clientId: number): Promise<void> {
-  const client = getClientById(clientId);
+  const client = await getClientById(clientId);
   if (!client) throw new Error("Client not found");
 
   await closeClientSession(clientId);
 
-  updateClientStatus(clientId, "logging_in", "Step 1/9: Opening IVAC portal & closing popups...");
+  await updateClientStatus(clientId, "logging_in", "Step 1/9: Opening IVAC portal & closing popups...");
   broadcastSse({ type: "clients_updated" });
 
   try {
@@ -390,7 +390,7 @@ export async function startClientSession(clientId: number): Promise<void> {
     }
 
     // Step 2: Click Sign In button if on landing page
-    updateClientStatus(clientId, "logging_in", "Step 2/9: Opening Sign In & filling credentials...");
+    await updateClientStatus(clientId, "logging_in", "Step 2/9: Opening Sign In & filling credentials...");
     broadcastSse({ type: "clients_updated" });
 
     await waitAndClickFirst(page, [
@@ -402,7 +402,7 @@ export async function startClientSession(clientId: number): Promise<void> {
     await page.waitForTimeout(500);
     await dismissPopups(page);
 
-    const password = getClientPassword(clientId) ?? "";
+    const password = (await getClientPassword(clientId)) ?? "";
     const phoneInput = page
       .locator(
         'input[type="tel"], input[placeholder*="01"], input[name*="contact" i], input[id*="contact" i], input[name*="mobile" i], input[name*="phone" i], input[id*="mobile" i], input[id*="phone" i]',
@@ -506,11 +506,11 @@ export async function startClientSession(clientId: number): Promise<void> {
 
     // Step 6: Upload PDFs -> Verification -> Confirm All Information is Correct -> Save and Continue
     const resolvedPdfs = await Promise.all(
-      client.pdfs.map((p) => ensurePdfLocalFromSupabase(p.storedPath, normalizePhone(client.phone), UPLOADS_DIR)),
+      client.pdfs.map((p) => downloadPdfFromSupabase(p.storedPath, UPLOADS_DIR)),
     );
     const existingPdfs = resolvedPdfs.filter((p): p is string => Boolean(p && fs.existsSync(p)));
     if (existingPdfs.length > 0) {
-      updateClientStatus(
+      await updateClientStatus(
         clientId,
         "logged_in",
         `Step 6/9: Uploading ${existingPdfs.length} PDF(s)...`,
@@ -624,7 +624,15 @@ export async function startClientSession(clientId: number): Promise<void> {
         if (val) dateVals.push(val);
       }
 
-      for (const candidateDate of dateVals) {
+      const orderedDates =
+        client.slotMode === "preferred" && client.preferredDates.length > 0
+          ? [
+              ...client.preferredDates.filter((d) => dateVals.includes(d)),
+              ...dateVals.filter((d) => !client.preferredDates.includes(d)),
+            ]
+          : dateVals;
+
+      for (const candidateDate of orderedDates) {
         if (session.aborted) return;
         updateClientStatus(
           clientId,
@@ -701,7 +709,7 @@ export async function startClientSession(clientId: number): Promise<void> {
       return;
     }
     const message = err instanceof Error ? err.message : "Failed to run Playwright session";
-    updateClientStatus(clientId, "failed", `Failed: ${message}`);
+    await updateClientStatus(clientId, "failed", `Failed: ${message}`);
     broadcastSse({ type: "clients_updated" });
   }
 }
@@ -709,16 +717,16 @@ export async function startClientSession(clientId: number): Promise<void> {
 export async function pauseClientSession(clientId: number): Promise<void> {
   const session = sessions.get(clientId);
   if (!session) {
-    updateClientStatus(clientId, "manual_action", "Paused by operator (no active browser)");
+    await updateClientStatus(clientId, "manual_action", "Paused by operator (no active browser)");
     broadcastSse({ type: "clients_updated" });
     return;
   }
-  updateClientStatus(clientId, "manual_action", "Paused by operator. Click Resume to continue.");
+  await updateClientStatus(clientId, "manual_action", "Paused by operator. Click Resume to continue.");
   broadcastSse({ type: "clients_updated" });
 }
 
 export async function continueClientSession(clientId: number): Promise<void> {
-  const client = getClientById(clientId);
+  const client = await getClientById(clientId);
   if (!client) throw new Error("Client not found");
 
   const session = sessions.get(clientId);
@@ -733,7 +741,7 @@ export async function continueClientSession(clientId: number): Promise<void> {
     return;
   }
 
-  updateClientStatus(clientId, "selecting_slot", "Resumed in active browser session");
+  await updateClientStatus(clientId, "selecting_slot", "Resumed in active browser session");
   broadcastSse({ type: "clients_updated" });
 }
 
@@ -745,7 +753,7 @@ export async function stopClientSession(clientId: number): Promise<void> {
     await session.context.close().catch(() => undefined);
     sessions.delete(clientId);
   }
-  updateClientStatus(clientId, "stopped", "Stopped by operator");
+  await updateClientStatus(clientId, "stopped", "Stopped by operator");
   broadcastSse({ type: "clients_updated" });
 }
 

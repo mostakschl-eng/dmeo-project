@@ -33,7 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Sync
@@ -62,8 +62,8 @@ import com.ivac.otpbridge.R
 @Composable
 fun BridgeScreen(
     state: BridgeUiState,
-    onServerUrlChange: (String) -> Unit,
     onPhoneChange: (String) -> Unit,
+    onPairKeyChange: (String) -> Unit,
     onSaveAndConnect: () -> Unit,
     onRequestSmsPermission: () -> Unit = {},
 ) {
@@ -94,13 +94,14 @@ fun BridgeScreen(
             ServerConfigCard(
                 state = state,
                 isDark = isDark,
-                onServerUrlChange = onServerUrlChange,
                 onPhoneChange = onPhoneChange,
+                onPairKeyChange = onPairKeyChange,
                 onSaveAndConnect = onSaveAndConnect,
             )
 
             SmsPermissionCard(
                 granted = state.smsPermissionGranted,
+                denied = state.smsPermissionDenied,
                 isDark = isDark,
                 onClick = onRequestSmsPermission,
             )
@@ -272,8 +273,8 @@ private fun StatusBanner(
 private fun ServerConfigCard(
     state: BridgeUiState,
     isDark: Boolean,
-    onServerUrlChange: (String) -> Unit,
     onPhoneChange: (String) -> Unit,
+    onPairKeyChange: (String) -> Unit,
     onSaveAndConnect: () -> Unit,
 ) {
     val fieldShape = RoundedCornerShape(14.dp)
@@ -299,36 +300,17 @@ private fun ServerConfigCard(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Server Configuration",
+                    text = "Device Pairing",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "Configure your bridge endpoint and client phone",
+                    text = "Enter your IVAC phone number and the Pair Key from the dashboard",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-
-            OutlinedTextField(
-                value = state.serverUrl,
-                onValueChange = onServerUrlChange,
-                label = { Text("Backend Server URL", maxLines = 1, softWrap = false) },
-                placeholder = { Text("https://your-server.com") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Link,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                },
-                singleLine = true,
-                shape = fieldShape,
-                colors = fieldColors,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                modifier = Modifier.fillMaxWidth(),
-            )
 
             OutlinedTextField(
                 value = state.phone,
@@ -346,6 +328,24 @@ private fun ServerConfigCard(
                 shape = fieldShape,
                 colors = fieldColors,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+                value = state.pairKey,
+                onValueChange = onPairKeyChange,
+                label = { Text("Pair Key", maxLines = 1, softWrap = false) },
+                placeholder = { Text("IVAC-XXXX-XXXX") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                },
+                singleLine = true,
+                shape = fieldShape,
+                colors = fieldColors,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -389,6 +389,7 @@ private fun ServerConfigCard(
 @Composable
 private fun SmsPermissionCard(
     granted: Boolean,
+    denied: Boolean,
     isDark: Boolean,
     onClick: () -> Unit,
 ) {
@@ -454,7 +455,11 @@ private fun SmsPermissionCard(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = if (granted) "Ready to receive OTPs" else "Tap Allow to read OTP SMS",
+                        text = when {
+                            granted -> "Ready to receive OTPs"
+                            denied -> "SMS permission was not granted. Automatic SMS reading is unavailable."
+                            else -> "Tap Allow to read OTP SMS"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (granted) MaterialTheme.colorScheme.onSurfaceVariant else accentColor,
                     )

@@ -2,6 +2,7 @@ import type {
   ClientRecord,
   ClientStatus,
   DashboardSummary,
+  DeviceKeyRecord,
   SmsLogRecord,
 } from "@ivac/shared";
 
@@ -38,13 +39,16 @@ export async function uploadClientPdfs(clientId: number, files: File[]): Promise
   if (!res.ok) throw new Error("Failed to upload PDF(s)");
 }
 
-export async function uploadClientPdf(clientId: number, file: File): Promise<void> {
-  return uploadClientPdfs(clientId, [file]);
-}
-
 export async function deleteClientPdf(clientId: number, pdfId: number): Promise<void> {
   const res = await fetch(`/api/clients/${clientId}/pdfs/${pdfId}`, { method: "DELETE" });
   if (!res.ok) throw new Error("Failed to delete PDF");
+}
+
+export async function fetchClientPassword(clientId: number): Promise<string> {
+  const res = await fetch(`/api/clients/${clientId}/password`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message ?? "Failed to load password");
+  return String(data.password ?? "");
 }
 
 export async function startClientSession(clientId: number): Promise<void> {
@@ -119,4 +123,43 @@ export async function fetchSmsLogs(clientId: number): Promise<SmsLogRecord[]> {
   if (!res.ok) throw new Error("Failed to load SMS logs");
   const data = await res.json();
   return data.logs;
+}
+
+export async function fetchDeviceKeys(): Promise<{
+  keys: DeviceKeyRecord[];
+  supabaseEnabled: boolean;
+}> {
+  const res = await fetch("/api/keys");
+  if (!res.ok) throw new Error("Failed to load device keys");
+  return res.json();
+}
+
+export async function generateDeviceKey(
+  phone: string,
+  label = "",
+): Promise<DeviceKeyRecord> {
+  const res = await fetch("/api/keys", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone, label }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message ?? "Failed to generate key");
+  return data.key;
+}
+
+export async function deleteDeviceKey(id: number): Promise<void> {
+  const res = await fetch(`/api/keys/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const data = await res.json();
+    throw new Error(data.message ?? "Failed to remove key");
+  }
+}
+
+export async function deleteAllDeviceKeys(): Promise<void> {
+  const res = await fetch("/api/keys", { method: "DELETE" });
+  if (!res.ok) {
+    const data = await res.json();
+    throw new Error(data.message ?? "Failed to remove all keys");
+  }
 }

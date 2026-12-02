@@ -21,29 +21,25 @@ class MainActivity : ComponentActivity() {
 
     private val smsPermissions = arrayOf(
         Manifest.permission.RECEIVE_SMS,
-        Manifest.permission.READ_SMS,
     )
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { results ->
-        val granted = results.values.all { it }
-        viewModel.onSmsPermissionResult(granted)
+    ) {
+        viewModel.onSmsPermissionResult(hasSmsPermissions(), requested = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        viewModel.onSmsPermissionResult(hasSmsPermissions())
-
         setContent {
             BridgeTheme {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 BridgeScreen(
                     state = state,
-                    onServerUrlChange = viewModel::onServerUrlChange,
                     onPhoneChange = viewModel::onPhoneChange,
+                    onPairKeyChange = viewModel::onPairKeyChange,
                     onSaveAndConnect = {
                         viewModel.saveAndConnect(onNeedSmsPermission = ::ensureSmsPermissions)
                     },
@@ -51,6 +47,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onSmsPermissionResult(hasSmsPermissions())
     }
 
     private fun hasSmsPermissions(): Boolean = smsPermissions.all { permission ->

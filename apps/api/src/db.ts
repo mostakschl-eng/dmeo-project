@@ -1,222 +1,29 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type {
   ClientPdfRecord,
   ClientRecord,
   ClientStatus,
   CreateClientInput,
   DashboardSummary,
+  DeviceKeyRecord,
+  SlotMode,
   SmsLogRecord,
 } from "@ivac/shared";
+import {
+  deletePdfFromSupabase,
+  getSupabase,
+  requireSupabase,
+} from "./supabase.js";
 
 const BASE_DATA_DIR = process.env.IVAC_DATA_DIR?.trim();
 const MODULE_DIR = typeof __dirname !== "undefined" ? __dirname : import.meta.dirname;
-const DATA_DIR = BASE_DATA_DIR
-  ? path.resolve(BASE_DATA_DIR, "data")
-  : path.resolve(MODULE_DIR, "../data");
 export const UPLOADS_DIR = BASE_DATA_DIR
-  ? path.resolve(BASE_DATA_DIR, "uploads")
-  : path.resolve(MODULE_DIR, "../uploads");
+  ? path.resolve(BASE_DATA_DIR, "pdf-cache")
+  : path.resolve(MODULE_DIR, "../pdf-cache");
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-
-const db = new DatabaseSync(path.join(DATA_DIR, "ivac.db"));
-
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS clients (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone TEXT NOT NULL,
-    phone_normalized TEXT NOT NULL,
-    full_name TEXT NOT NULL,
-    web_file_id TEXT NOT NULL DEFAULT '',
-    ivac_center TEXT NOT NULL,
-    visa_type TEXT NOT NULL DEFAULT 'Tourist',
-    batch_tag TEXT NOT NULL DEFAULT 'ivac 1',
-    preferred_dates TEXT NOT NULL DEFAULT '[]',
-    selected_date TEXT,
-    pdf_original_name TEXT,
-    pdf_stored_path TEXT,
-    status TEXT NOT NULL DEFAULT 'created',
-    status_note TEXT,
-    device_id TEXT,
-    app_version TEXT,
-    last_heartbeat_at TEXT,
-    latest_otp TEXT,
-    latest_otp_at TEXT,
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_clients_phone_norm ON clients(phone_normalized);
-
-  CREATE TABLE IF NOT EXISTS sms_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    client_id INTEGER NOT NULL,
-    phone TEXT NOT NULL,
-    otp TEXT NOT NULL,
-    sender TEXT,
-    message TEXT NOT NULL,
-    received_at TEXT NOT NULL,
-    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS client_pdfs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    client_id INTEGER NOT NULL,
-    original_name TEXT NOT NULL,
-    stored_path TEXT NOT NULL,
-    uploaded_at TEXT NOT NULL,
-    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
-  );
-`);
-
-function ensureColumn(table: string, column: string, definition: string) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-  }
-}
-
-ensureColumn("clients", "mission", "TEXT NOT NULL DEFAULT 'Dhaka'");
-ensureColumn("clients", "email", "TEXT NOT NULL DEFAULT ''");
-ensureColumn("clients", "ivac_password", "TEXT NOT NULL DEFAULT ''");
-ensureColumn("clients", "slot_mode", "TEXT NOT NULL DEFAULT 'auto'");
-
-// Migrate legacy single-PDF columns into client_pdfs once if needed
-db.exec(`
-  INSERT INTO client_pdfs (client_id, original_name, stored_path, uploaded_at)
-  SELECT c.id, c.pdf_original_name, COALESCE(c.pdf_stored_path, ''), c.updated_at
-  FROM clients c
-  WHERE c.pdf_original_name IS NOT NULL
-    AND c.pdf_original_name != ''
-    AND NOT EXISTS (SELECT 1 FROM client_pdfs p WHERE p.client_id = c.id);
-`);
-
-function seedDemoDataIfEmpty() {
-  const countRow = db.prepare("SELECT COUNT(*) as total FROM clients").get() as { total: number };
-  if (countRow.total > 0) return;
-
-  const now = Date.now();
-  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
-
-  const insertClient = db.prepare(`
-    INSERT INTO clients (
-      phone, phone_normalized, full_name, web_file_id, ivac_center, visa_type,
-      batch_tag, preferred_dates, selected_date, pdf_original_name,
-      status, status_note, device_id, app_version, last_heartbeat_at,
-      latest_otp, latest_otp_at, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const c1 = insertClient.run(
-    "01403206154",
-    "01403206154",
-    "Tariqul Islam",
-    "BGDDV849201",
-    "Dhaka (JFP)",
-    "Tourist",
-    "ivac 1",
-    JSON.stringify(["2026-12-05", "2026-12-06", "2026-12-08"]),
-    null,
-    "tariqul_webfile.pdf",
-    "waiting_otp",
-    "Waiting for IVAC login OTP from Android app",
-    "1b03dc25",
-    "1.2.3",
-    iso(-2 * 60_000),
-    "482910",
-    iso(-5 * 60_000),
-    "",
-    iso(-60 * 60_000),
-    iso(-2 * 60_000),
-  );
-
-  insertClient.run(
-    "01846945444",
-    "01846945444",
-    "Nusrat Jahan",
-    "BGDDV773120",
-    "Dhaka (Gulshan)",
-    "Medical",
-    "ivac 1",
-    JSON.stringify(["2026-12-04", "2026-12-07"]),
-    null,
-    "nusrat_medical.pdf",
-    "manual_action",
-    "CAPTCHA / payment confirmation required",
-    "5573cc1f",
-    "1.2.3",
-    iso(-45 * 60_000),
-    "913504",
-    iso(-50 * 60_000),
-    "",
-    iso(-3 * 3600_000),
-    iso(-45 * 60_000),
-  );
-
-  insertClient.run(
-    "01711223344",
-    "01711223344",
-    "Mahmudul Hasan",
-    "BGDDV619842",
-    "Chattogram",
-    "Tourist",
-    "ivac 1",
-    JSON.stringify(["2026-12-03", "2026-12-05"]),
-    "2026-12-03",
-    "mahmudul_visa.pdf",
-    "completed",
-    "Slot booked for 2026-12-03",
-    "9a44fe10",
-    "1.2.3",
-    iso(-1 * 60_000),
-    "705218",
-    iso(-20 * 60_000),
-    "",
-    iso(-5 * 3600_000),
-    iso(-15 * 60_000),
-  );
-
-  insertClient.run(
-    "01738308899",
-    "01738308899",
-    "Sadia Afrin",
-    "",
-    "Sylhet",
-    "Tourist",
-    "ivac 1",
-    JSON.stringify(["2026-12-09", "2026-12-10"]),
-    null,
-    null,
-    "created",
-    "Ready to start browser session",
-    null,
-    null,
-    null,
-    null,
-    null,
-    "",
-    iso(-30 * 60_000),
-    iso(-30 * 60_000),
-  );
-
-  db.prepare(
-    "INSERT INTO sms_logs (client_id, phone, otp, sender, message, received_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(
-    Number(c1.lastInsertRowid),
-    "01403206154",
-    "482910",
-    "IVAC-BD",
-    "Your IVAC verification OTP code is 482910. Valid for 5 minutes.",
-    iso(-5 * 60_000),
-  );
-}
-
-seedDemoDataIfEmpty();
 
 export function normalizePhone(raw: string): string {
   const digits = raw.replace(/\D/g, "");
@@ -227,314 +34,667 @@ export function normalizePhone(raw: string): string {
 }
 
 const ONLINE_WINDOW_MS = 20 * 60 * 1000;
+const KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-export function listClientPdfs(clientId: number): ClientPdfRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM client_pdfs WHERE client_id = ? ORDER BY id ASC")
-    .all(clientId) as Record<string, unknown>[];
-
-  return rows.map((row) => ({
-    id: Number(row.id),
-    clientId: Number(row.client_id),
-    originalName: String(row.original_name),
-    storedPath: String(row.stored_path),
-    uploadedAt: String(row.uploaded_at),
-  }));
+export function generatePairKeyCode(): string {
+  const bytes = crypto.randomBytes(8);
+  const chars = Array.from(bytes, (b) => KEY_ALPHABET[b % KEY_ALPHABET.length]).join("");
+  return `IVAC-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
 }
 
-function mapClientRow(row: Record<string, unknown>): ClientRecord {
+function isOnline(lastHeartbeatAt: string | null): boolean {
+  if (!lastHeartbeatAt) return false;
+  const ts = Date.parse(lastHeartbeatAt);
+  return Number.isFinite(ts) && Date.now() - ts <= ONLINE_WINDOW_MS;
+}
+
+function useMemoryDb(): boolean {
+  return process.env.IVAC_USE_MEMORY_DB === "true";
+}
+
+// ---------------------------------------------------------------------------
+// In-Memory Store (ONLY used when IVAC_USE_MEMORY_DB=true for offline tests)
+// ---------------------------------------------------------------------------
+
+interface MemActivity {
+  deviceId: string | null;
+  appVersion: string | null;
+  lastHeartbeatAt: string | null;
+  latestOtp: string | null;
+  latestOtpAt: string | null;
+  smsLogs: SmsLogRecord[];
+}
+
+interface MemClient extends ClientRecord {
+  phoneNormalized: string;
+  ivacPassword: string;
+  deviceKeyId: number | null;
+}
+
+const mem = {
+  nextClientId: 1,
+  nextPdfId: 1,
+  nextKeyId: 1,
+  nextOtpId: 1,
+  clients: new Map<number, MemClient>(),
+  keys: new Map<number, DeviceKeyRecord>(),
+  activity: new Map<string, MemActivity>(),
+};
+
+function toPublicClient(c: MemClient): ClientRecord {
+  const act = mem.activity.get(c.phoneNormalized);
+  const lastHeartbeatAt = act?.lastHeartbeatAt ?? null;
+  return {
+    id: c.id,
+    phone: c.phone,
+    fullName: c.fullName,
+    hasPassword: c.hasPassword,
+    slotMode: c.slotMode,
+    preferredDates: c.preferredDates,
+    selectedDate: c.selectedDate,
+    pdfOriginalName: c.pdfs[0]?.originalName ?? null,
+    pdfStoredPath: c.pdfs[0]?.storedPath ?? null,
+    pdfs: c.pdfs,
+    status: c.status,
+    statusNote: c.statusNote,
+    deviceId: act?.deviceId ?? null,
+    appVersion: act?.appVersion ?? null,
+    lastHeartbeatAt,
+    appOnline: isOnline(lastHeartbeatAt),
+    latestOtp: act?.latestOtp ?? null,
+    latestOtpAt: act?.latestOtpAt ?? null,
+    notes: c.notes,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Supabase Row Mappers (3-table schema: device_keys, clients, device_activity)
+// ---------------------------------------------------------------------------
+
+interface ActivityRow {
+  phone_normalized: string;
+  device_id: string | null;
+  app_version: string | null;
+  last_heartbeat_at: string | null;
+  latest_otp: string | null;
+  latest_otp_at: string | null;
+  sms_logs: unknown;
+}
+
+function parseJsonPdfs(raw: unknown, clientId: number): ClientPdfRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item, idx) => {
+    const p = (item ?? {}) as Record<string, unknown>;
+    return {
+      id: Number(p.id ?? idx + 1),
+      clientId,
+      originalName: String(p.originalName ?? "webfile.pdf"),
+      storedPath: String(p.storagePath ?? p.storedPath ?? ""),
+      uploadedAt: String(p.uploadedAt ?? new Date().toISOString()),
+    };
+  });
+}
+
+function parsePreferredDates(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((d) => String(d).trim()).filter(Boolean);
+}
+
+function parseJsonSmsLogs(raw: unknown, clientId: number, phone: string): SmsLogRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item, idx) => {
+    const s = (item ?? {}) as Record<string, unknown>;
+    return {
+      id: Number(s.id ?? idx + 1),
+      clientId,
+      phone,
+      otp: String(s.otp ?? ""),
+      sender: (s.sender as string | null) ?? null,
+      message: String(s.message ?? ""),
+      receivedAt: String(s.receivedAt ?? new Date().toISOString()),
+    };
+  });
+}
+
+function mapClientRow(row: Record<string, unknown>, act: ActivityRow | undefined): ClientRecord {
   const id = Number(row.id);
-  const lastHeartbeatAt = (row.last_heartbeat_at as string | null) ?? null;
-  const appOnline =
-    lastHeartbeatAt !== null &&
-    Date.now() - new Date(lastHeartbeatAt).getTime() <= ONLINE_WINDOW_MS;
-
-  const pdfs = listClientPdfs(id);
-  const latestPdf = pdfs.length > 0 ? pdfs[pdfs.length - 1] : null;
-
+  const pdfs = parseJsonPdfs(row.pdfs, id);
+  const lastHeartbeatAt = act?.last_heartbeat_at ?? null;
+  const rawMode = String(row.slot_mode ?? "auto");
+  const slotMode: SlotMode = rawMode === "preferred" ? "preferred" : "auto";
   return {
     id,
     phone: String(row.phone),
     fullName: String(row.full_name),
-    hasPassword: Boolean(row.ivac_password && String(row.ivac_password).length > 0),
+    hasPassword: Boolean(String(row.ivac_password ?? "").trim()),
+    slotMode,
+    preferredDates: parsePreferredDates(row.preferred_dates),
     selectedDate: (row.selected_date as string | null) ?? null,
-    pdfOriginalName: latestPdf?.originalName ?? ((row.pdf_original_name as string | null) ?? null),
-    pdfStoredPath: latestPdf?.storedPath ?? ((row.pdf_stored_path as string | null) ?? null),
+    pdfOriginalName: pdfs[0]?.originalName ?? null,
+    pdfStoredPath: pdfs[0]?.storedPath ?? null,
     pdfs,
-    status: row.status as ClientStatus,
+    status: String(row.status) as ClientStatus,
     statusNote: (row.status_note as string | null) ?? null,
-    deviceId: (row.device_id as string | null) ?? null,
-    appVersion: (row.app_version as string | null) ?? null,
+    deviceId: act?.device_id ?? null,
+    appVersion: act?.app_version ?? null,
     lastHeartbeatAt,
-    appOnline,
-    latestOtp: (row.latest_otp as string | null) ?? null,
-    latestOtpAt: (row.latest_otp_at as string | null) ?? null,
+    appOnline: isOnline(lastHeartbeatAt),
+    latestOtp: act?.latest_otp ?? null,
+    latestOtpAt: act?.latest_otp_at ?? null,
     notes: String(row.notes ?? ""),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
 }
 
-export function listClients(): ClientRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM clients ORDER BY updated_at DESC, id DESC")
-    .all() as Record<string, unknown>[];
-  return rows.map(mapClientRow);
-}
-
-export function getClientById(id: number): ClientRecord | null {
-  const row = db
-    .prepare("SELECT * FROM clients WHERE id = ?")
-    .get(id) as Record<string, unknown> | undefined;
-  return row ? mapClientRow(row) : null;
-}
-
-export function getClientByPhone(phone: string): ClientRecord | null {
-  const norm = normalizePhone(phone);
-  const row = db
-    .prepare("SELECT * FROM clients WHERE phone_normalized = ? ORDER BY id DESC LIMIT 1")
-    .get(norm) as Record<string, unknown> | undefined;
-  return row ? mapClientRow(row) : null;
-}
-
-export function getClientPassword(id: number): string | null {
-  const row = db
-    .prepare("SELECT ivac_password FROM clients WHERE id = ?")
-    .get(id) as { ivac_password?: string } | undefined;
-  return row?.ivac_password ? String(row.ivac_password) : null;
-}
-
-export function createClient(
-  input: CreateClientInput,
-  pdfs: { originalName: string; storedPath: string }[] = [],
-): ClientRecord {
-  const now = new Date().toISOString();
-  const latestPdf = pdfs.length > 0 ? pdfs[pdfs.length - 1] : null;
-  const stmt = db.prepare(`
-    INSERT INTO clients (
-      phone, phone_normalized, full_name, email, ivac_password,
-      web_file_id, mission, ivac_center, visa_type,
-      batch_tag, slot_mode, preferred_dates, pdf_original_name, pdf_stored_path,
-      status, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?)
-  `);
-
-  const result = stmt.run(
-    input.phone,
-    normalizePhone(input.phone),
-    input.fullName,
-    input.ivacPassword,
-    "",
-    "",
-    "",
-    "",
-    "ivac 1",
-    "auto",
-    "[]",
-    latestPdf?.originalName ?? null,
-    latestPdf?.storedPath ?? null,
-    input.notes ?? "",
-    now,
-    now,
-  );
-
-  const clientId = Number(result.lastInsertRowid);
-  if (pdfs.length > 0) {
-    const insertPdf = db.prepare(
-      "INSERT INTO client_pdfs (client_id, original_name, stored_path, uploaded_at) VALUES (?, ?, ?, ?)",
-    );
-    for (const file of pdfs) {
-      insertPdf.run(clientId, file.originalName, file.storedPath, now);
-    }
-  }
-
-  return getClientById(clientId)!;
-}
-
-export function addClientPdfs(
-  id: number,
-  files: { originalName: string; storedPath: string }[],
-): ClientRecord | null {
-  const existing = getClientById(id);
-  if (!existing) return null;
-  if (files.length === 0) return existing;
-
-  const now = new Date().toISOString();
-  const insertPdf = db.prepare(
-    "INSERT INTO client_pdfs (client_id, original_name, stored_path, uploaded_at) VALUES (?, ?, ?, ?)",
-  );
-  for (const file of files) {
-    insertPdf.run(id, file.originalName, file.storedPath, now);
-  }
-
-  const latest = files[files.length - 1];
-  db.prepare(
-    "UPDATE clients SET pdf_original_name = ?, pdf_stored_path = ?, updated_at = ? WHERE id = ?",
-  ).run(latest.originalName, latest.storedPath, now, id);
-
-  return getClientById(id);
-}
-
-export function getClientPdfById(clientId: number, pdfId: number): ClientPdfRecord | null {
-  const row = db
-    .prepare("SELECT * FROM client_pdfs WHERE id = ? AND client_id = ?")
-    .get(pdfId, clientId) as Record<string, unknown> | undefined;
-  if (!row) return null;
+function mapDeviceKeyRow(row: Record<string, unknown>): DeviceKeyRecord {
   return {
     id: Number(row.id),
-    clientId: Number(row.client_id),
-    originalName: String(row.original_name),
-    storedPath: String(row.stored_path),
-    uploadedAt: String(row.uploaded_at),
+    phone: String(row.phone),
+    phoneNormalized: String(row.phone_normalized),
+    pairKey: String(row.pair_key),
+    label: String(row.label ?? ""),
+    deviceId: (row.device_id as string | null) ?? null,
+    isActive: Boolean(row.is_active),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
   };
 }
 
-export function deleteClientPdf(clientId: number, pdfId: number): ClientRecord | null {
-  const pdf = getClientPdfById(clientId, pdfId);
-  if (!pdf) return null;
+// ---------------------------------------------------------------------------
+// Clients CRUD
+// ---------------------------------------------------------------------------
 
-  if (pdf.storedPath && fs.existsSync(pdf.storedPath)) {
-    try {
-      fs.unlinkSync(pdf.storedPath);
-    } catch {
-      // ignore cleanup error
-    }
+export async function listClients(): Promise<ClientRecord[]> {
+  if (useMemoryDb()) {
+    return Array.from(mem.clients.values())
+      .sort((a, b) => b.id - a.id)
+      .map(toPublicClient);
   }
 
-  db.prepare("DELETE FROM client_pdfs WHERE id = ? AND client_id = ?").run(pdfId, clientId);
-  const remaining = listClientPdfs(clientId);
-  const latest = remaining.length > 0 ? remaining[remaining.length - 1] : null;
-  const now = new Date().toISOString();
-  db.prepare(
-    "UPDATE clients SET pdf_original_name = ?, pdf_stored_path = ?, updated_at = ? WHERE id = ?",
-  ).run(latest?.originalName ?? null, latest?.storedPath ?? null, now, clientId);
+  const sb = requireSupabase();
+  const [clientsRes, actRes] = await Promise.all([
+    sb.from("clients").select("*").order("id", { ascending: false }),
+    sb
+      .from("device_activity")
+      .select("phone_normalized, device_id, app_version, last_heartbeat_at, latest_otp, latest_otp_at"),
+  ]);
 
+  if (clientsRes.error) throw new Error(clientsRes.error.message);
+  if (actRes.error) throw new Error(actRes.error.message);
+
+  const actByPhone = new Map<string, ActivityRow>();
+  for (const row of (actRes.data ?? []) as ActivityRow[]) {
+    actByPhone.set(row.phone_normalized, row);
+  }
+
+  return (clientsRes.data ?? []).map((row) =>
+    mapClientRow(row, actByPhone.get(String(row.phone_normalized))),
+  );
+}
+
+export async function getClientById(id: number): Promise<ClientRecord | null> {
+  if (useMemoryDb()) {
+    const found = mem.clients.get(id);
+    return found ? toPublicClient(found) : null;
+  }
+
+  const sb = requireSupabase();
+  const { data: row, error } = await sb.from("clients").select("*").eq("id", id).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!row) return null;
+
+  const { data: act } = await sb
+    .from("device_activity")
+    .select("phone_normalized, device_id, app_version, last_heartbeat_at, latest_otp, latest_otp_at")
+    .eq("phone_normalized", String(row.phone_normalized))
+    .maybeSingle();
+
+  return mapClientRow(row, (act as ActivityRow | null) ?? undefined);
+}
+
+export async function getClientByPhone(phone: string): Promise<ClientRecord | null> {
+  const norm = normalizePhone(phone);
+  if (useMemoryDb()) {
+    for (const c of mem.clients.values()) {
+      if (c.phoneNormalized === norm) return toPublicClient(c);
+    }
+    return null;
+  }
+
+  const sb = requireSupabase();
+  const { data: row, error } = await sb
+    .from("clients")
+    .select("*")
+    .eq("phone_normalized", norm)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!row) return null;
+  return getClientById(Number(row.id));
+}
+
+export async function getClientPassword(id: number): Promise<string | null> {
+  if (useMemoryDb()) {
+    return mem.clients.get(id)?.ivacPassword ?? null;
+  }
+
+  const sb = requireSupabase();
+  const { data, error } = await sb
+    .from("clients")
+    .select("ivac_password")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? String(data.ivac_password ?? "") : null;
+}
+
+export async function createClient(
+  input: CreateClientInput,
+  pdfs: { originalName: string; storedPath: string }[] = [],
+): Promise<ClientRecord> {
+  const phoneNormalized = normalizePhone(input.phone);
+  const now = new Date().toISOString();
+  const slotMode: SlotMode = input.slotMode === "preferred" ? "preferred" : "auto";
+  const preferredDates = (input.preferredDates ?? []).map((d) => d.trim()).filter(Boolean);
+
+  if (useMemoryDb()) {
+    const existing = Array.from(mem.clients.values()).find(
+      (c) => c.phoneNormalized === phoneNormalized,
+    );
+    const id = existing?.id ?? mem.nextClientId++;
+    const linkedKey = Array.from(mem.keys.values()).find(
+      (k) => k.phoneNormalized === phoneNormalized,
+    );
+    const pdfRecords: ClientPdfRecord[] = [
+      ...(existing?.pdfs ?? []),
+      ...pdfs.map((p) => ({
+        id: mem.nextPdfId++,
+        clientId: id,
+        originalName: p.originalName,
+        storedPath: p.storedPath,
+        uploadedAt: now,
+      })),
+    ];
+    const record: MemClient = {
+      id,
+      phone: input.phone.trim(),
+      phoneNormalized,
+      fullName: input.fullName.trim(),
+      ivacPassword: input.ivacPassword.trim(),
+      hasPassword: Boolean(input.ivacPassword.trim()),
+      slotMode,
+      preferredDates,
+      selectedDate: existing?.selectedDate ?? null,
+      pdfOriginalName: pdfRecords[0]?.originalName ?? null,
+      pdfStoredPath: pdfRecords[0]?.storedPath ?? null,
+      pdfs: pdfRecords,
+      status: existing?.status ?? "created",
+      statusNote: existing?.statusNote ?? null,
+      deviceId: null,
+      appVersion: null,
+      lastHeartbeatAt: null,
+      appOnline: false,
+      latestOtp: null,
+      latestOtpAt: null,
+      notes: input.notes ?? "",
+      deviceKeyId: linkedKey?.id ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    mem.clients.set(id, record);
+    return toPublicClient(record);
+  }
+
+  const sb = requireSupabase();
+  const [{ data: keyRow }, { data: existingRow }] = await Promise.all([
+    sb.from("device_keys").select("id").eq("phone_normalized", phoneNormalized).maybeSingle(),
+    sb.from("clients").select("id, pdfs").eq("phone_normalized", phoneNormalized).maybeSingle(),
+  ]);
+
+  const existingPdfs = Array.isArray(existingRow?.pdfs)
+    ? (existingRow.pdfs as Array<Record<string, unknown>>)
+    : [];
+  const nextPdfs = [
+    ...existingPdfs,
+    ...pdfs.map((p, idx) => ({
+      id: Date.now() + idx,
+      originalName: p.originalName,
+      storagePath: p.storedPath,
+      uploadedAt: now,
+    })),
+  ];
+
+  const { data: upserted, error } = await sb
+    .from("clients")
+    .upsert(
+      {
+        phone: input.phone.trim(),
+        phone_normalized: phoneNormalized,
+        full_name: input.fullName.trim(),
+        ivac_password: input.ivacPassword.trim(),
+        slot_mode: slotMode,
+        preferred_dates: preferredDates,
+        notes: input.notes ?? "",
+        device_key_id: keyRow?.id ?? null,
+        pdfs: nextPdfs,
+        updated_at: now,
+      },
+      { onConflict: "phone_normalized" },
+    )
+    .select("id")
+    .single();
+
+  if (error || !upserted) {
+    throw new Error(error?.message ?? "Failed to create client in Supabase");
+  }
+  const created = await getClientById(Number(upserted.id));
+  if (!created) throw new Error("Failed to load created client");
+  return created;
+}
+
+export async function addClientPdfs(
+  clientId: number,
+  pdfs: { originalName: string; storedPath: string }[],
+): Promise<ClientRecord | null> {
+  if (pdfs.length === 0) return getClientById(clientId);
+  const now = new Date().toISOString();
+
+  if (useMemoryDb()) {
+    const c = mem.clients.get(clientId);
+    if (!c) return null;
+    for (const p of pdfs) {
+      c.pdfs.push({
+        id: mem.nextPdfId++,
+        clientId,
+        originalName: p.originalName,
+        storedPath: p.storedPath,
+        uploadedAt: now,
+      });
+    }
+    c.updatedAt = now;
+    return toPublicClient(c);
+  }
+
+  const sb = requireSupabase();
+  const { data: row, error: fetchErr } = await sb
+    .from("clients")
+    .select("pdfs")
+    .eq("id", clientId)
+    .maybeSingle();
+  if (fetchErr) throw new Error(fetchErr.message);
+  if (!row) return null;
+
+  const existingPdfs = Array.isArray(row.pdfs)
+    ? (row.pdfs as Array<Record<string, unknown>>)
+    : [];
+  const nextPdfs = [
+    ...existingPdfs,
+    ...pdfs.map((p, idx) => ({
+      id: Date.now() + idx,
+      originalName: p.originalName,
+      storagePath: p.storedPath,
+      uploadedAt: now,
+    })),
+  ];
+
+  const { error } = await sb
+    .from("clients")
+    .update({ pdfs: nextPdfs, updated_at: now })
+    .eq("id", clientId);
+  if (error) throw new Error(error.message);
   return getClientById(clientId);
 }
 
-export function attachPdf(id: number, originalName: string, storedPath: string): ClientRecord | null {
-  return addClientPdfs(id, [{ originalName, storedPath }]);
+export async function getClientPdfById(
+  clientId: number,
+  pdfId: number,
+): Promise<ClientPdfRecord | null> {
+  const client = await getClientById(clientId);
+  return client?.pdfs.find((p) => p.id === pdfId) ?? null;
 }
 
-export function updateClientStatus(
-  id: number,
+export async function deleteClientPdf(clientId: number, pdfId: number): Promise<boolean> {
+  if (useMemoryDb()) {
+    const c = mem.clients.get(clientId);
+    if (!c) return false;
+    const target = c.pdfs.find((p) => p.id === pdfId);
+    if (!target) return false;
+    c.pdfs = c.pdfs.filter((p) => p.id !== pdfId);
+    if (target.storedPath && fs.existsSync(target.storedPath)) {
+      fs.rmSync(target.storedPath, { force: true });
+    }
+    return true;
+  }
+
+  const client = await getClientById(clientId);
+  if (!client) return false;
+  const target = client.pdfs.find((p) => p.id === pdfId);
+  if (!target) return false;
+
+  const remaining = client.pdfs
+    .filter((p) => p.id !== pdfId)
+    .map((p) => ({
+      id: p.id,
+      originalName: p.originalName,
+      storagePath: p.storedPath,
+      uploadedAt: p.uploadedAt,
+    }));
+
+  const sb = requireSupabase();
+  const { error } = await sb
+    .from("clients")
+    .update({ pdfs: remaining, updated_at: new Date().toISOString() })
+    .eq("id", clientId);
+  if (error) throw new Error(error.message);
+
+  await deletePdfFromSupabase(target.storedPath);
+  return true;
+}
+
+export async function updateClientStatus(
+  clientId: number,
   status: ClientStatus,
   statusNote?: string | null,
   selectedDate?: string | null,
-): ClientRecord | null {
-  const existing = getClientById(id);
-  if (!existing) return null;
-
+): Promise<ClientRecord | null> {
   const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE clients
-     SET status = ?,
-         status_note = ?,
-         selected_date = COALESCE(?, selected_date),
-         updated_at = ?
-     WHERE id = ?`,
-  ).run(status, statusNote ?? null, selectedDate ?? null, now, id);
 
-  return getClientById(id);
+  if (useMemoryDb()) {
+    const c = mem.clients.get(clientId);
+    if (!c) return null;
+    c.status = status;
+    if (statusNote !== undefined) c.statusNote = statusNote;
+    if (selectedDate !== undefined) c.selectedDate = selectedDate;
+    c.updatedAt = now;
+    return toPublicClient(c);
+  }
+
+  const sb = requireSupabase();
+  const updatePayload: Record<string, unknown> = {
+    status,
+    updated_at: now,
+  };
+  if (statusNote !== undefined) updatePayload.status_note = statusNote;
+  if (selectedDate !== undefined) updatePayload.selected_date = selectedDate;
+
+  const { error } = await sb.from("clients").update(updatePayload).eq("id", clientId);
+  if (error) throw new Error(error.message);
+  return getClientById(clientId);
 }
 
-export function deleteClient(id: number): boolean {
-  const existing = getClientById(id);
+export async function deleteClient(clientId: number): Promise<boolean> {
+  if (useMemoryDb()) {
+    return mem.clients.delete(clientId);
+  }
+
+  const existing = await getClientById(clientId);
   if (!existing) return false;
 
   for (const pdf of existing.pdfs) {
-    if (pdf.storedPath && fs.existsSync(pdf.storedPath)) {
-      try {
-        fs.unlinkSync(pdf.storedPath);
-      } catch {
-        // ignore
-      }
-    }
-  }
-  if (existing.pdfStoredPath && fs.existsSync(existing.pdfStoredPath)) {
-    try {
-      fs.unlinkSync(existing.pdfStoredPath);
-    } catch {
-      // ignore
-    }
+    await deletePdfFromSupabase(pdf.storedPath);
   }
 
-  db.prepare("DELETE FROM client_pdfs WHERE client_id = ?").run(id);
-  db.prepare("DELETE FROM sms_logs WHERE client_id = ?").run(id);
-  const res = db.prepare("DELETE FROM clients WHERE id = ?").run(id);
-  return res.changes > 0;
+  const sb = requireSupabase();
+  const { error } = await sb.from("clients").delete().eq("id", clientId);
+  if (error) throw new Error(error.message);
+  return true;
 }
 
-export function recordHeartbeat(
+// ---------------------------------------------------------------------------
+// Mobile Device Activity (device_activity table: heartbeat + OTP + sms_logs)
+// ---------------------------------------------------------------------------
+
+export async function recordHeartbeat(
   phone: string,
   deviceId: string,
   appVersion: string,
-): ClientRecord | null {
-  const existing = getClientByPhone(phone);
-  if (!existing) return null;
-
+): Promise<ClientRecord | null> {
+  const norm = normalizePhone(phone);
   const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE clients
-     SET device_id = ?, app_version = ?, last_heartbeat_at = ?, updated_at = ?
-     WHERE id = ?`,
-  ).run(deviceId, appVersion, now, now, existing.id);
 
-  return getClientById(existing.id);
+  if (useMemoryDb()) {
+    const prev = mem.activity.get(norm);
+    mem.activity.set(norm, {
+      deviceId,
+      appVersion,
+      lastHeartbeatAt: now,
+      latestOtp: prev?.latestOtp ?? null,
+      latestOtpAt: prev?.latestOtpAt ?? null,
+      smsLogs: prev?.smsLogs ?? [],
+    });
+    return getClientByPhone(phone);
+  }
+
+  const sb = requireSupabase();
+  const { data: keyRow } = await sb
+    .from("device_keys")
+    .select("id")
+    .eq("phone_normalized", norm)
+    .maybeSingle();
+
+  if (keyRow?.id) {
+    await sb.from("device_activity").upsert(
+      {
+        device_key_id: keyRow.id,
+        phone_normalized: norm,
+        device_id: deviceId,
+        app_version: appVersion,
+        last_heartbeat_at: now,
+        updated_at: now,
+      },
+      { onConflict: "phone_normalized" },
+    );
+  }
+
+  return getClientByPhone(phone);
 }
 
-export function recordOtp(
+export async function recordOtp(
   phone: string,
   otp: string,
   sender: string | null | undefined,
   message: string,
-): { client: ClientRecord; log: SmsLogRecord } | null {
-  const existing = getClientByPhone(phone);
+): Promise<{ client: ClientRecord; log: SmsLogRecord } | null> {
+  const norm = normalizePhone(phone);
+  const now = new Date().toISOString();
+  const existing = await getClientByPhone(phone);
   if (!existing) return null;
 
-  const now = new Date().toISOString();
-  const insert = db
-    .prepare(
-      "INSERT INTO sms_logs (client_id, phone, otp, sender, message, received_at) VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .run(existing.id, phone, otp, sender ?? null, message, now);
+  if (useMemoryDb()) {
+    const prev = mem.activity.get(norm);
+    const log: SmsLogRecord = {
+      id: mem.nextOtpId++,
+      clientId: existing.id,
+      phone: existing.phone,
+      otp,
+      sender: sender ?? null,
+      message,
+      receivedAt: now,
+    };
+    mem.activity.set(norm, {
+      deviceId: prev?.deviceId ?? null,
+      appVersion: prev?.appVersion ?? null,
+      lastHeartbeatAt: prev?.lastHeartbeatAt ?? null,
+      latestOtp: otp,
+      latestOtpAt: now,
+      smsLogs: [log, ...(prev?.smsLogs ?? [])].slice(0, 50),
+    });
+    const refreshed = await getClientById(existing.id);
+    return refreshed ? { client: refreshed, log } : null;
+  }
 
-  db.prepare(
-    "UPDATE clients SET latest_otp = ?, latest_otp_at = ?, updated_at = ? WHERE id = ?",
-  ).run(otp, now, now, existing.id);
+  const sb = requireSupabase();
+  const [{ data: keyRow }, { data: actRow }] = await Promise.all([
+    sb.from("device_keys").select("id").eq("phone_normalized", norm).maybeSingle(),
+    sb.from("device_activity").select("sms_logs").eq("phone_normalized", norm).maybeSingle(),
+  ]);
 
-  const client = getClientById(existing.id)!;
-  const log: SmsLogRecord = {
-    id: Number(insert.lastInsertRowid),
-    clientId: existing.id,
-    phone,
+  const logId = Date.now();
+  const entry = {
+    id: logId,
     otp,
     sender: sender ?? null,
     message,
     receivedAt: now,
   };
+  const existingLogs = Array.isArray(actRow?.sms_logs) ? actRow.sms_logs : [];
+  const nextLogs = [entry, ...existingLogs].slice(0, 50);
 
-  return { client, log };
+  if (keyRow?.id) {
+    const { error } = await sb.from("device_activity").upsert(
+      {
+        device_key_id: keyRow.id,
+        phone_normalized: norm,
+        latest_otp: otp,
+        latest_otp_at: now,
+        sms_logs: nextLogs,
+        updated_at: now,
+      },
+      { onConflict: "phone_normalized" },
+    );
+    if (error) throw new Error(error.message);
+  }
+
+  const updatedClient = await getClientById(existing.id);
+  if (!updatedClient) return null;
+  return {
+    client: updatedClient,
+    log: {
+      id: logId,
+      clientId: updatedClient.id,
+      phone: updatedClient.phone,
+      otp,
+      sender: sender ?? null,
+      message,
+      receivedAt: now,
+    },
+  };
 }
 
-export function listSmsLogs(clientId: number): SmsLogRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM sms_logs WHERE client_id = ? ORDER BY id DESC LIMIT 50")
-    .all(clientId) as Record<string, unknown>[];
+export async function listSmsLogs(clientId: number): Promise<SmsLogRecord[]> {
+  const client = await getClientById(clientId);
+  if (!client) return [];
+  const norm = normalizePhone(client.phone);
 
-  return rows.map((row) => ({
-    id: Number(row.id),
-    clientId: Number(row.client_id),
-    phone: String(row.phone),
-    otp: String(row.otp),
-    sender: (row.sender as string | null) ?? null,
-    message: String(row.message),
-    receivedAt: String(row.received_at),
-  }));
+  if (useMemoryDb()) {
+    return mem.activity.get(norm)?.smsLogs ?? [];
+  }
+
+  const sb = requireSupabase();
+  const { data, error } = await sb
+    .from("device_activity")
+    .select("sms_logs")
+    .eq("phone_normalized", norm)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return [];
+  return parseJsonSmsLogs(data.sms_logs, clientId, client.phone);
 }
 
-export function getSummary(): DashboardSummary {
-  const clients = listClients();
+export async function getSummary(): Promise<DashboardSummary> {
+  const clients = await listClients();
   return {
     totalClients: clients.length,
     loggedIn: clients.filter((c) => c.status === "logged_in" || c.status === "selecting_slot")
@@ -544,4 +704,116 @@ export function getSummary(): DashboardSummary {
     completed: clients.filter((c) => c.status === "completed").length,
     appOnline: clients.filter((c) => c.appOnline).length,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Device Pairing Keys CRUD (device_keys table — cascades to device_activity)
+// ---------------------------------------------------------------------------
+
+export async function listDeviceKeys(): Promise<DeviceKeyRecord[]> {
+  if (useMemoryDb()) {
+    return Array.from(mem.keys.values()).sort((a, b) => b.id - a.id);
+  }
+
+  const sb = requireSupabase();
+  const { data, error } = await sb
+    .from("device_keys")
+    .select("*")
+    .order("updated_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data ?? []).map(mapDeviceKeyRow);
+}
+
+export async function upsertDeviceKey(
+  phone: string,
+  label = "",
+  customKey?: string,
+): Promise<DeviceKeyRecord> {
+  const norm = normalizePhone(phone);
+  const pairKey = (customKey?.trim() || generatePairKeyCode()).toUpperCase();
+  const now = new Date().toISOString();
+
+  if (useMemoryDb()) {
+    const existing = Array.from(mem.keys.values()).find((k) => k.phoneNormalized === norm);
+    const id = existing?.id ?? mem.nextKeyId++;
+    const record: DeviceKeyRecord = {
+      id,
+      phone: phone.trim(),
+      phoneNormalized: norm,
+      pairKey,
+      label: label.trim() || existing?.label || "",
+      deviceId: null,
+      isActive: true,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    mem.keys.set(id, record);
+    return record;
+  }
+
+  const sb = requireSupabase();
+  const { data, error } = await sb
+    .from("device_keys")
+    .upsert(
+      {
+        phone: phone.trim(),
+        phone_normalized: norm,
+        pair_key: pairKey,
+        label: label.trim(),
+        device_id: null,
+        is_active: true,
+        updated_at: now,
+      },
+      { onConflict: "phone_normalized" },
+    )
+    .select("*")
+    .single();
+
+  if (error || !data) {
+    throw new Error(error?.message ?? "Failed to save device key in Supabase");
+  }
+
+  await sb
+    .from("clients")
+    .update({ device_key_id: Number(data.id), updated_at: now })
+    .eq("phone_normalized", norm);
+
+  return mapDeviceKeyRow(data);
+}
+
+export async function deleteDeviceKey(id: number): Promise<DeviceKeyRecord | null> {
+  if (useMemoryDb()) {
+    const existing = mem.keys.get(id);
+    if (!existing) return null;
+    mem.keys.delete(id);
+    mem.activity.delete(existing.phoneNormalized);
+    return existing;
+  }
+
+  const sb = requireSupabase();
+  const { data: existing } = await sb
+    .from("device_keys")
+    .select("*")
+    .eq("id", id)
+    .maybeSingle();
+  if (!existing) return null;
+
+  // Deleting from device_keys automatically cascades to device_activity (ON DELETE CASCADE)
+  const { error } = await sb.from("device_keys").delete().eq("id", id);
+  if (error) throw new Error(error.message);
+
+  return mapDeviceKeyRow(existing);
+}
+
+export async function deleteAllDeviceKeys(): Promise<void> {
+  if (useMemoryDb()) {
+    mem.keys.clear();
+    mem.activity.clear();
+    return;
+  }
+
+  const sb = requireSupabase();
+  // Deleting from device_keys automatically cascades to device_activity (ON DELETE CASCADE)
+  const { error } = await sb.from("device_keys").delete().gte("id", 0);
+  if (error) throw new Error(error.message);
 }

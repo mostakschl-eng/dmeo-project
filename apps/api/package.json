@@ -8,11 +8,10 @@
     "demo:portal": "node --import tsx src/mock-portal.ts",
     "build": "tsc --noEmit",
     "start": "node --import tsx src/index.ts",
-    "test": "node --import tsx --test src/automation.test.ts",
+    "test": "node --import tsx --test src/automation.test.ts src/dashboard.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@fastify/cors": "^11.0.0",
     "@fastify/multipart": "^9.0.3",
     "@ivac/shared": "workspace:*",
     "@supabase/supabase-js": "^2.120.0",

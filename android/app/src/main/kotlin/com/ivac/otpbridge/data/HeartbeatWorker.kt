@@ -20,7 +20,7 @@ class HeartbeatWorker(
     @SuppressLint("HardwareIds")
     override suspend fun doWork(): Result {
         val config = BridgeSettings.load(applicationContext)
-        if (config.serverUrl.isBlank() || config.phone.isBlank()) {
+        if (config.phone.isBlank() || config.pairKey.isBlank()) {
             return Result.success()
         }
 
@@ -32,8 +32,8 @@ class HeartbeatWorker(
         return withContext(Dispatchers.IO) {
             runCatching {
                 val response = BridgeClient.connect(
-                    serverUrl = config.serverUrl,
                     phone = config.phone,
+                    pairKey = config.pairKey,
                     deviceId = deviceId,
                 )
                 if (response.ok) Result.success() else Result.retry()
